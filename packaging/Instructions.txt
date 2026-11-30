@@ -48,9 +48,11 @@ What's inside
   - The phone battery level is shown in the PC program (right of "Connection")
     and in the tray icon menu. You get a notification at 15% and 5%.
   - Pictures and GIFs on top of the video: the "+ Picture / GIF" button on the
-    preview, or drop a file onto the preview. Drag - move, corners - size,
+    preview, or drop a file onto the preview. Drag - move (snaps to the edges and
+    centre, Ctrl - no snapping), corners - size,
     circle on top - rotate, mouse wheel - size, Del - delete.
-    Right click - layers, opacity, hide. Also visible in the webcam.
+    Right click - position (centre, corners, edges), opacity, hide.
+    Also visible in the webcam.
   - Program language: ⚙ -> "Language" (русский, English, українська).
     The phone app and the bot use the phone's language, the OBS plugin uses OBS's.
 

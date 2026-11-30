@@ -132,6 +132,7 @@ struct App {
     int ov_drag = 0;                 // 0 none, 1 move, 2 scale, 3 rotate
     POINT ov_p0{};                   // mouse at drag start
     double ov_cx0 = 0, ov_cy0 = 0, ov_size0 = 0, ov_rot0 = 0;
+    double ov_guide_x = -1, ov_guide_y = -1;  // snap guide lines while dragging (frame pixels), -1 = none
     std::atomic<bool> frame_pending{false};
     DWORD last_preview = 0;
 
@@ -1537,6 +1538,20 @@ void OverlayScreenCorners(int i, const RECT& img, POINT pts[4]) {
     for (int k = 0; k < 4; k++) pts[k] = {img.left + (LONG)lround(xy[2 * k] * sx), img.top + (LONG)lround(xy[2 * k + 1] * sy)};
 }
 
+// Axis-aligned bounding box of a layer in frame pixels.
+void OverlayBox(int i, int fw, int fh, double& x0, double& y0, double& x1, double& y1) {
+    double xy[8];
+    g_ovl.Corners(i, fw, fh, xy);
+    x0 = x1 = xy[0];
+    y0 = y1 = xy[1];
+    for (int k = 1; k < 4; k++) {
+        x0 = std::min(x0, xy[2 * k]);
+        x1 = std::max(x1, xy[2 * k]);
+        y0 = std::min(y0, xy[2 * k + 1]);
+        y1 = std::max(y1, xy[2 * k + 1]);
+    }
+}
+
 POINT RotateHandle(const POINT c[4]) {
     // above the middle of the top edge, pointing away from the centre
     double mx = (c[0].x + c[1].x) / 2.0, my = (c[0].y + c[1].y) / 2.0;
@@ -1557,6 +1572,27 @@ void PaintOverlayUi(HDC dc, const RECT& img) {
     SetTextColor(dc, t.text);
     DrawTextW(dc, TRW(L"+ Картинка / GIF"), -1, &b, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     int sel = g.ov_sel;
+    if (g.ov_drag == 1 && (g.ov_guide_x >= 0 || g.ov_guide_y >= 0)) {  // snap guides
+        int fw, fh;
+        FrameSize(fw, fh);
+        HPEN gp = CreatePen(PS_DOT, 1, RGB(255, 80, 200));
+        HGDIOBJ op = SelectObject(dc, gp);
+        SetBkMode(dc, TRANSPARENT);
+        if (g.ov_guide_x >= 0) {
+            int x = img.left + (int)lround(g.ov_guide_x * (img.right - img.left) / fw);
+            x = std::min<int>(x, img.right - 1);
+            MoveToEx(dc, x, img.top, nullptr);
+            LineTo(dc, x, img.bottom);
+        }
+        if (g.ov_guide_y >= 0) {
+            int y = img.top + (int)lround(g.ov_guide_y * (img.bottom - img.top) / fh);
+            y = std::min<int>(y, img.bottom - 1);
+            MoveToEx(dc, img.left, y, nullptr);
+            LineTo(dc, img.right, y);
+        }
+        SelectObject(dc, op);
+        DeleteObject(gp);
+    }
     if (sel >= 0 && sel < g_ovl.Count()) {
         POINT c[4];
         OverlayScreenCorners(sel, img, c);
@@ -1583,7 +1619,7 @@ void PaintOverlayUi(HDC dc, const RECT& img) {
         FillRect(dc, &hr, hb);
         DeleteObject(hb);
         SetTextColor(dc, RGB(230, 230, 230));
-        DrawTextW(dc, TRW(L"Тяни - двигать • уголки - размер • кружок - поворот (Shift - по 15°) • колесо - размер • ПКМ - меню • Del - удалить"),
+        DrawTextW(dc, TRW(L"Тяни - двигать (липнет к краям, Ctrl - без) • уголки - размер • кружок - поворот • колесо - размер • ПКМ - меню • Del - удалить"),
                   -1, &hr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     SelectObject(dc, of);
@@ -1695,6 +1731,26 @@ void OverlayMouseMove(POINT p, bool shift) {
     if (g.ov_drag == 1) {
         l.cx = std::max(-0.5, std::min(1.5, g.ov_cx0 + (p.x - g.ov_p0.x) / iw));
         l.cy = std::max(-0.5, std::min(1.5, g.ov_cy0 + (p.y - g.ov_p0.y) / ih));
+        g.ov_guide_x = g.ov_guide_y = -1;
+        if (GetKeyState(VK_CONTROL) >= 0) {  // magnet to the frame edges and centre lines (hold Ctrl to place freely, as in OBS)
+            g_ovl.Set(g.ov_sel, l);
+            int fw, fh;
+            FrameSize(fw, fh);
+            double x0, y0, x1, y1;
+            OverlayBox(g.ov_sel, fw, fh, x0, y0, x1, y1);
+            double tx = S(10) * fw / iw, ty = S(10) * fh / ih;  // ~10 screen pixels
+            double best = tx, shift = 0;
+            const double xs[3][2] = {{x0, 0}, {(x0 + x1) / 2, fw / 2.0}, {x1, (double)fw}};
+            for (auto& c : xs)
+                if (fabs(c[1] - c[0]) < best) { best = fabs(c[1] - c[0]); shift = c[1] - c[0]; g.ov_guide_x = c[1]; }
+            l.cx += shift / fw;
+            best = ty;
+            shift = 0;
+            const double ys[3][2] = {{y0, 0}, {(y0 + y1) / 2, fh / 2.0}, {y1, (double)fh}};
+            for (auto& c : ys)
+                if (fabs(c[1] - c[0]) < best) { best = fabs(c[1] - c[0]); shift = c[1] - c[0]; g.ov_guide_y = c[1]; }
+            l.cy += shift / fh;
+        }
     } else if (g.ov_drag == 2) {
         double d0 = std::max(2.0, Dist(g.ov_p0.x, g.ov_p0.y, ccx, ccy));
         l.size = std::max(0.02, std::min(4.0, g.ov_size0 * Dist(p.x, p.y, ccx, ccy) / d0));
@@ -1713,6 +1769,8 @@ void OverlayMouseMove(POINT p, bool shift) {
 void OverlayMouseUp() {
     if (!g.ov_drag) return;
     g.ov_drag = 0;
+    g.ov_guide_x = g.ov_guide_y = -1;
+    OverlayChanged();
     ReleaseCapture();
     SaveOverlays();
 }
@@ -1759,7 +1817,7 @@ bool OverlayKey(WPARAM vk) {
 }
 
 enum { IDM_OV_ADD = 41000, IDM_OV_FRONT, IDM_OV_UP, IDM_OV_DOWN, IDM_OV_BACK, IDM_OV_ROT0, IDM_OV_HIDE, IDM_OV_DEL,
-       IDM_OV_CLEAR, IDM_OV_OP100, IDM_OV_OP75, IDM_OV_OP50, IDM_OV_OP25, IDM_OV_LAYER0 = 41100 };
+       IDM_OV_CLEAR, IDM_OV_OP100, IDM_OV_OP75, IDM_OV_OP50, IDM_OV_OP25, IDM_OV_PLACE0 = 41050, IDM_OV_LAYER0 = 41100 };
 
 std::wstring LayerName(int i) {
     std::wstring f = g_ovl.Get(i).file;
@@ -1786,11 +1844,15 @@ bool OverlayContextMenu(POINT p) {
         for (int k = 0; k < 4; k++)
             AppendMenuW(op, MF_STRING | (lround(l.opacity * 100) == ops[k] ? MF_CHECKED : 0), IDM_OV_OP100 + k,
                         (std::to_wstring(ops[k]) + L"%").c_str());
-        AppendMenuW(m, MF_STRING, IDM_OV_FRONT, TRW(L"На передний план"));
-        AppendMenuW(m, MF_STRING, IDM_OV_UP, TRW(L"Выше"));
-        AppendMenuW(m, MF_STRING, IDM_OV_DOWN, TRW(L"Ниже"));
-        AppendMenuW(m, MF_STRING, IDM_OV_BACK, TRW(L"На задний план"));
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        HMENU pl = CreatePopupMenu();
+        const wchar_t* names[9] = {TRW(L"Слева сверху"), TRW(L"Сверху по центру"), TRW(L"Справа сверху"),
+                                   TRW(L"Слева по центру"), TRW(L"По центру"), TRW(L"Справа по центру"),
+                                   TRW(L"Слева снизу"), TRW(L"Снизу по центру"), TRW(L"Справа снизу")};
+        for (int k = 0; k < 9; k++) {
+            AppendMenuW(pl, MF_STRING, IDM_OV_PLACE0 + k, names[k]);
+            if (k == 2 || k == 5) AppendMenuW(pl, MF_SEPARATOR, 0, nullptr);
+        }
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)pl, TRW(L"Расположить"));
         AppendMenuW(m, MF_POPUP, (UINT_PTR)op, TRW(L"Прозрачность"));
         AppendMenuW(m, MF_STRING | (l.rot == 0 ? MF_GRAYED : 0), IDM_OV_ROT0, TRW(L"Убрать поворот"));
         AppendMenuW(m, MF_STRING, IDM_OV_HIDE, TRW(L"Скрыть"));
@@ -1829,7 +1891,20 @@ bool OverlayContextMenu(POINT p) {
         g.ov_sel = -1;
         break;
     default:
-        if (cmd >= IDM_OV_OP100 && cmd <= IDM_OV_OP25) {
+        if (cmd >= IDM_OV_PLACE0 && cmd < IDM_OV_PLACE0 + 9) {
+            // 3x3 grid: column 0 left / 1 centre / 2 right, row 0 top / 1 middle / 2 bottom, flush with the edges
+            int k = cmd - IDM_OV_PLACE0, col = k % 3, row = k / 3;
+            int fw, fh;
+            FrameSize(fw, fh);
+            double x0, y0, x1, y1;
+            OverlayBox(sel, fw, fh, x0, y0, x1, y1);
+            double bw = x1 - x0, bh = y1 - y0;
+            double tx = col == 0 ? bw / 2 : col == 1 ? fw / 2.0 : fw - bw / 2;
+            double ty = row == 0 ? bh / 2 : row == 1 ? fh / 2.0 : fh - bh / 2;
+            l.cx = tx / fw;
+            l.cy = ty / fh;
+            g_ovl.Set(sel, l);
+        } else if (cmd >= IDM_OV_OP100 && cmd <= IDM_OV_OP25) {
             l.opacity = (100 - 25 * (cmd - IDM_OV_OP100)) / 100.0;
             g_ovl.Set(sel, l);
         } else if (cmd >= IDM_OV_LAYER0 && cmd < IDM_OV_LAYER0 + n) {
