@@ -125,7 +125,7 @@ bool LoadOverlayImage(const std::wstring& file, OverlayImage& out, std::wstring&
                     delay = (int)MetaUInt(q, L"/grctlext/Delay", 10) * 10;
                     disposal = (int)MetaUInt(q, L"/grctlext/Disposal", 0);
                 }
-                if (delay < 20) delay = 100;  // browsers treat 0/10 ms as 100 ms
+                if (delay < 10) delay = 100;  // 0 = "as fast as possible": 100 ms like browsers; 10 ms is kept (60 FPS GIFs use 20/20/10)
                 if (disposal == 3) prev = canvas;
                 Over(canvas, (int)cw, (int)ch, px, (int)fw, (int)fh, left, top);
             } else {
