@@ -51,6 +51,7 @@ What's inside
     preview, or drop a file onto the preview. Drag - move (snaps to the edges and
     centre, Ctrl - no snapping), corners - size,
     circle on top - rotate, mouse wheel - size, Del - delete.
+    Crop: double-click the picture or right click -> "Crop".
     Right click - position (centre, corners, edges), opacity, hide.
     Also visible in the webcam.
   - Program language: ⚙ -> "Language" (русский, English, українська).

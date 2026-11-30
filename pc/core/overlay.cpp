@@ -221,10 +221,22 @@ void Overlays::MoveTo(int i, int to) {
     items_.insert(items_.begin() + to, std::move(p));
 }
 
+double Overlays::AspectOf(const Item& it) {
+    if (!it.img || it.img->w <= 0) return 1.0;
+    const OverlayLayer& l = it.layer;
+    double cw = std::max(0.001, l.crop_r - l.crop_l), ch = std::max(0.001, l.crop_b - l.crop_t);
+    return (it.img->h * ch) / (it.img->w * cw);
+}
+
 double Overlays::Aspect(int i) const {
     std::lock_guard<std::mutex> lk(mu_);
-    if (i < 0 || i >= (int)items_.size() || !items_[i]->img || items_[i]->img->w <= 0) return 1.0;
-    return (double)items_[i]->img->h / items_[i]->img->w;
+    if (i < 0 || i >= (int)items_.size()) return 1.0;
+    return AspectOf(*items_[i]);
+}
+
+std::shared_ptr<OverlayImage> Overlays::Image(int i) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return i >= 0 && i < (int)items_.size() ? items_[i]->img : nullptr;
 }
 
 bool Overlays::AnyVisible() const {
@@ -258,7 +270,7 @@ int Overlays::HitTest(double fx, double fy, int w, int h) const {
         const auto& it = items_[i];
         if (!it->layer.visible || !it->img) continue;
         double dw, dh;
-        Geometry(it->layer, (double)it->img->h / std::max(1, it->img->w), w, h, dw, dh);
+        Geometry(it->layer, AspectOf(*it), w, h, dw, dh);
         double dx = fx * w - it->layer.cx * w, dy = fy * h - it->layer.cy * h;
         double c = cos(it->layer.rot * kPi / 180), s = sin(it->layer.rot * kPi / 180);
         double u = dx * c + dy * s, v = -dx * s + dy * c;
@@ -272,9 +284,11 @@ void Overlays::Render(Item& it, int fi, int w, int h) {
     const OverlayImage& img = *it.img;
     const OverlayLayer& l = it.layer;
     double dw, dh;
-    Geometry(l, (double)img.h / std::max(1, img.w), w, h, dw, dh);
+    Geometry(l, AspectOf(it), w, h, dw, dh);
     double c = cos(l.rot * kPi / 180), s = sin(l.rot * kPi / 180);
     double cx = l.cx * w, cy = l.cy * h;
+    const double cl = std::max(0.0, std::min(1.0, l.crop_l)), ct = std::max(0.0, std::min(1.0, l.crop_t));
+    const double ccw = std::max(0.001, std::min(1.0, l.crop_r) - cl), cch = std::max(0.001, std::min(1.0, l.crop_b) - ct);
     // bounding box
     double hx = fabs(dw / 2 * c) + fabs(dh / 2 * s), hy = fabs(dw / 2 * s) + fabs(dh / 2 * c);
     int x0 = std::max(0, (int)floor(cx - hx - 1)) & ~1, y0 = std::max(0, (int)floor(cy - hy - 1)) & ~1;
@@ -297,7 +311,7 @@ void Overlays::Render(Item& it, int fi, int w, int h) {
     const std::vector<uint8_t>* src = &img.frames[fi];
     int sw = img.w, sh = img.h;
     std::vector<uint8_t> small;
-    int f = (int)std::floor(std::min(sw / dw, sh / dh) / 1.5);
+    int f = (int)std::floor(std::min(sw * ccw / dw, sh * cch / dh) / 1.5);
     if (f >= 2) {
         int nw = sw / f, nh = sh / f;
         small.resize((size_t)nw * nh * 4);
@@ -314,8 +328,11 @@ void Overlays::Render(Item& it, int fi, int w, int h) {
         sh = nh;
     }
     const uint8_t* S = src->data();
+    // crop window in source pixels (outside of it the picture is transparent)
+    const int kx0 = (int)floor(cl * sw), ky0 = (int)floor(ct * sh);
+    const int kx1 = std::max(kx0 + 1, (int)ceil((cl + ccw) * sw)), ky1 = std::max(ky0 + 1, (int)ceil((ct + cch) * sh));
     auto px = [&](int x, int y, int k) -> double {
-        if (x < 0 || y < 0 || x >= sw || y >= sh) return 0.0;
+        if (x < kx0 || y < ky0 || x >= std::min(kx1, sw) || y >= std::min(ky1, sh)) return 0.0;
         return S[((size_t)y * sw + x) * 4 + k];
     };
     const bool bt709 = std::min(w, h) >= 720;
@@ -328,8 +345,8 @@ void Overlays::Render(Item& it, int fi, int w, int h) {
         for (int x = 0; x < it.bw; x++) {
             double dx = it.bx + x + 0.5 - cx, dy = it.by + y + 0.5 - cy;
             double u = dx * c + dy * s, v = -dx * s + dy * c;
-            double sx = (u / dw + 0.5) * sw - 0.5, sy = (v / dh + 0.5) * sh - 0.5;
-            if (sx < -1 || sy < -1 || sx > sw || sy > sh) continue;
+            double sx = (cl + (u / dw + 0.5) * ccw) * sw - 0.5, sy = (ct + (v / dh + 0.5) * cch) * sh - 0.5;
+            if (sx < kx0 - 1 || sy < ky0 - 1 || sx > kx1 || sy > ky1) continue;
             int ix = (int)floor(sx), iy = (int)floor(sy);
             double fx = sx - ix, fy = sy - iy;
             double b[4];  // B, G, R, A premultiplied
@@ -381,7 +398,8 @@ void Overlays::Compose(uint8_t* Y, int ys, uint8_t* UV, int uvs, int w, int h, i
         }
         const OverlayLayer& k = it.key_layer;
         bool same = it.key_frame == fi && it.key_w == w && it.key_h == h && k.cx == l.cx && k.cy == l.cy &&
-                    k.size == l.size && k.rot == l.rot && k.opacity == l.opacity;
+                    k.size == l.size && k.rot == l.rot && k.opacity == l.opacity && k.crop_l == l.crop_l &&
+                    k.crop_t == l.crop_t && k.crop_r == l.crop_r && k.crop_b == l.crop_b;
         if (!same) {
             Render(it, fi, w, h);
             it.key_frame = fi;

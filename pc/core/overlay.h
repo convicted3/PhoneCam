@@ -18,6 +18,8 @@ struct OverlayLayer {
     double rot = 0;         // degrees, clockwise
     double opacity = 1.0;   // 0..1
     bool visible = true;
+    // crop: the part of the picture that is shown, as fractions of the picture (0..1)
+    double crop_l = 0, crop_t = 0, crop_r = 1, crop_b = 1;
 };
 
 struct OverlayImage {       // decoded picture: premultiplied BGRA frames
@@ -40,7 +42,8 @@ public:
     OverlayLayer Get(int i) const;
     void Set(int i, const OverlayLayer& l);
     void MoveTo(int i, int new_index);  // layer order
-    double Aspect(int i) const;         // picture height / width
+    double Aspect(int i) const;         // shown (cropped) picture height / width
+    std::shared_ptr<OverlayImage> Image(int i) const;
     bool AnyVisible() const;
 
     // Topmost visible layer under the point (fx, fy in frame fractions) for a frame of w x h; -1 if none.
@@ -63,6 +66,7 @@ private:
         std::vector<uint8_t> ca, cu, cv;   // per chroma sample: alpha, premultiplied U, V
     };
     void Render(Item& it, int frame, int w, int h);
+    static double AspectOf(const Item& it);
     static void Geometry(const OverlayLayer& l, double aspect, int w, int h, double& dw, double& dh);
     mutable std::mutex mu_;
     std::vector<std::unique_ptr<Item>> items_;

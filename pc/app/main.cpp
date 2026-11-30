@@ -1486,8 +1486,8 @@ void SaveOverlays() {
     for (int i = 0; i < n; i++) {
         OverlayLayer l = g_ovl.Get(i);
         wchar_t v[1200];
-        swprintf(v, 1200, L"%.5f|%.5f|%.5f|%.3f|%.3f|%d|%ls", l.cx, l.cy, l.size, l.rot, l.opacity, l.visible ? 1 : 0,
-                 l.file.c_str());
+        swprintf(v, 1200, L"%.5f|%.5f|%.5f|%.3f|%.3f|%d|%.5f|%.5f|%.5f|%.5f|%ls", l.cx, l.cy, l.size, l.rot, l.opacity,
+                 l.visible ? 1 : 0, l.crop_l, l.crop_t, l.crop_r, l.crop_b, l.file.c_str());
         WritePrivateProfileStringW(sec, (L"o" + std::to_wstring(i)).c_str(), v, g.ini.c_str());
     }
 }
@@ -1499,8 +1499,15 @@ void LoadOverlays() {
         GetPrivateProfileStringW(L"overlays", (L"o" + std::to_wstring(i)).c_str(), L"", v, 1200, g.ini.c_str());
         OverlayLayer l;
         int vis = 1, pos = 0;
-        if (swscanf(v, L"%lf|%lf|%lf|%lf|%lf|%d|%n", &l.cx, &l.cy, &l.size, &l.rot, &l.opacity, &vis, &pos) < 6 || !pos)
-            continue;
+        if (swscanf(v, L"%lf|%lf|%lf|%lf|%lf|%d|%lf|%lf|%lf|%lf|%n", &l.cx, &l.cy, &l.size, &l.rot, &l.opacity, &vis,
+                    &l.crop_l, &l.crop_t, &l.crop_r, &l.crop_b, &pos) < 10 || !pos) {
+            // older format without crop
+            l.crop_l = l.crop_t = 0;
+            l.crop_r = l.crop_b = 1;
+            pos = 0;
+            if (swscanf(v, L"%lf|%lf|%lf|%lf|%lf|%d|%n", &l.cx, &l.cy, &l.size, &l.rot, &l.opacity, &vis, &pos) < 6 || !pos)
+                continue;
+        }
         l.file = v + pos;
         l.visible = vis != 0;
         auto img = std::make_shared<OverlayImage>();
@@ -1817,7 +1824,7 @@ bool OverlayKey(WPARAM vk) {
 }
 
 enum { IDM_OV_ADD = 41000, IDM_OV_FRONT, IDM_OV_UP, IDM_OV_DOWN, IDM_OV_BACK, IDM_OV_ROT0, IDM_OV_HIDE, IDM_OV_DEL,
-       IDM_OV_CLEAR, IDM_OV_OP100, IDM_OV_OP75, IDM_OV_OP50, IDM_OV_OP25, IDM_OV_PLACE0 = 41050, IDM_OV_LAYER0 = 41100 };
+       IDM_OV_CLEAR, IDM_OV_OP100, IDM_OV_OP75, IDM_OV_OP50, IDM_OV_OP25, IDM_OV_PLACE0 = 41050, IDM_OV_CROP = 41060, IDM_OV_LAYER0 = 41100 };
 
 std::wstring LayerName(int i) {
     std::wstring f = g_ovl.Get(i).file;
@@ -1825,6 +1832,436 @@ std::wstring LayerName(int i) {
     size_t us = f.find(L'_');  // drop our time prefix
     if (us != std::wstring::npos && us > 0 && iswdigit(f[0])) f = f.substr(us + 1);
     return f;
+}
+
+// ---------- crop editor: a separate window to choose which part of a picture is shown ----------
+struct CropEditor {
+    HWND wnd = nullptr;
+    int layer = -1;
+    std::shared_ptr<OverlayImage> img;
+    double l = 0, t = 0, r = 1, b = 1;   // crop (fractions of the picture)
+    int aspect = 0;                      // 0 free, 1 1:1, 2 4:3, 3 16:9, 4 9:16, 5 original
+    int drag = 0;                        // bit flags: 1 left, 2 top, 4 right, 8 bottom; 16 move; 32 new
+    POINT p0{};
+    double l0 = 0, t0 = 0, r0 = 1, b0 = 1;
+    RECT img_rc{};                       // where the picture is drawn
+    std::vector<uint8_t> base;           // picture over a checkerboard at display size (BGRA)
+    int bw = 0, bh = 0;
+    RECT btn[3]{}, asp[6]{};             // Reset / Cancel / Done, aspect chips
+} g_crop;
+
+const wchar_t* kAspectNames[6] = {L"", L"1:1", L"4:3", L"16:9", L"9:16", L""};
+
+void CropLayout() {
+    CropEditor& c = g_crop;
+    RECT cr;
+    GetClientRect(c.wnd, &cr);
+    int bar = S(64), m = S(16);
+    int aw = cr.right - 2 * m, ah = cr.bottom - bar - 2 * m;
+    if (!c.img || aw <= 0 || ah <= 0) return;
+    int w = aw, h = (int)((int64_t)aw * c.img->h / c.img->w);
+    if (h > ah) { h = ah; w = (int)((int64_t)ah * c.img->w / c.img->h); }
+    w = std::max(1, w);
+    h = std::max(1, h);
+    c.img_rc = {m + (aw - w) / 2, m + (ah - h) / 2, m + (aw - w) / 2 + w, m + (ah - h) / 2 + h};
+    if (w != c.bw || h != c.bh) {
+        c.bw = w;
+        c.bh = h;
+        c.base.assign((size_t)w * h * 4, 0);
+        const std::vector<uint8_t>& src = c.img->frames[0];
+        int cell = S(8);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                int sx = (int)((int64_t)x * c.img->w / w), sy = (int)((int64_t)y * c.img->h / h);
+                const uint8_t* s = &src[((size_t)sy * c.img->w + sx) * 4];
+                int bg = ((x / cell + y / cell) & 1) ? 200 : 150;
+                uint8_t* d = &c.base[((size_t)y * w + x) * 4];
+                for (int k = 0; k < 3; k++) d[k] = (uint8_t)(s[k] + bg * (255 - s[3]) / 255);
+                d[3] = 255;
+            }
+    }
+    // bottom bar: aspect chips on the left, buttons on the right
+    int by = cr.bottom - bar + S(16), bh2 = S(32);
+    int x = m;
+    for (int i = 0; i < 6; i++) {
+        int cw = i == 0 || i == 5 ? S(96) : S(56);
+        c.asp[i] = {x, by, x + cw, by + bh2};
+        x += cw + S(6);
+    }
+    int bx = cr.right - m;
+    const int bws[3] = {S(110), S(100), S(110)};  // Done, Cancel, Reset (right to left)
+    for (int i = 2; i >= 0; i--) {
+        int k = 2 - i;
+        c.btn[i] = {bx - bws[k], by, bx, by + bh2};
+        bx -= bws[k] + S(8);
+    }
+}
+
+// crop rectangle in window pixels
+RECT CropScreenRect() {
+    CropEditor& c = g_crop;
+    int w = c.img_rc.right - c.img_rc.left, h = c.img_rc.bottom - c.img_rc.top;
+    return {c.img_rc.left + (LONG)lround(c.l * w), c.img_rc.top + (LONG)lround(c.t * h),
+            c.img_rc.left + (LONG)lround(c.r * w), c.img_rc.top + (LONG)lround(c.b * h)};
+}
+
+double CropTargetAspect() {  // width / height in picture pixels, 0 = free
+    CropEditor& c = g_crop;
+    switch (c.aspect) {
+    case 1: return 1.0;
+    case 2: return 4.0 / 3;
+    case 3: return 16.0 / 9;
+    case 4: return 9.0 / 16;
+    case 5: return (double)c.img->w / c.img->h;
+    }
+    return 0;
+}
+
+// Makes the crop fit the chosen aspect ratio (keeps the centre, stays inside the picture).
+void CropApplyAspect() {
+    CropEditor& c = g_crop;
+    double a = CropTargetAspect();
+    if (a <= 0) return;
+    double W = c.img->w, H = c.img->h;
+    double cw = (c.r - c.l) * W, ch = (c.b - c.t) * H;
+    double mx = (c.l + c.r) / 2 * W, my = (c.t + c.b) / 2 * H;
+    if (cw / ch > a) cw = ch * a; else ch = cw / a;
+    // fit inside
+    double s = std::min({1.0, W / cw, H / ch});
+    cw *= s;
+    ch *= s;
+    mx = std::max(cw / 2, std::min(W - cw / 2, mx));
+    my = std::max(ch / 2, std::min(H - ch / 2, my));
+    c.l = (mx - cw / 2) / W;
+    c.r = (mx + cw / 2) / W;
+    c.t = (my - ch / 2) / H;
+    c.b = (my + ch / 2) / H;
+}
+
+void PaintCrop(HDC wdc) {
+    CropEditor& c = g_crop;
+    const Theme& th = T();
+    RECT cr;
+    GetClientRect(c.wnd, &cr);
+    HDC dc = CreateCompatibleDC(wdc);
+    HBITMAP bm = CreateCompatibleBitmap(wdc, cr.right, cr.bottom);
+    HGDIOBJ obm = SelectObject(dc, bm);
+    HBRUSH bg = CreateSolidBrush(th.bg);
+    FillRect(dc, &cr, bg);
+    DeleteObject(bg);
+    if (c.bw > 0) {
+        // picture, darkened outside the crop
+        std::vector<uint8_t> buf = c.base;
+        int x0 = (int)lround(c.l * c.bw), x1 = (int)lround(c.r * c.bw), y0 = (int)lround(c.t * c.bh), y1 = (int)lround(c.b * c.bh);
+        for (int y = 0; y < c.bh; y++)
+            for (int x = 0; x < c.bw; x++)
+                if (x < x0 || x >= x1 || y < y0 || y >= y1) {
+                    uint8_t* d = &buf[((size_t)y * c.bw + x) * 4];
+                    d[0] = d[0] * 3 / 10;
+                    d[1] = d[1] * 3 / 10;
+                    d[2] = d[2] * 3 / 10;
+                }
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+        bi.bmiHeader.biWidth = c.bw;
+        bi.bmiHeader.biHeight = -c.bh;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        SetDIBitsToDevice(dc, c.img_rc.left, c.img_rc.top, c.bw, c.bh, 0, 0, 0, c.bh, buf.data(), &bi, DIB_RGB_COLORS);
+        // crop frame, thirds and handles
+        RECT q = CropScreenRect();
+        HPEN pen = Pen(th.accent, std::max(1, S(2)));
+        HGDIOBJ op = SelectObject(dc, pen);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, q.left, q.top, q.right, q.bottom);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+        HPEN thin = CreatePen(PS_DOT, 1, RGB(255, 255, 255));
+        SelectObject(dc, thin);
+        SetBkMode(dc, TRANSPARENT);
+        for (int k = 1; k <= 2; k++) {
+            int x = q.left + (q.right - q.left) * k / 3, y = q.top + (q.bottom - q.top) * k / 3;
+            MoveToEx(dc, x, q.top, nullptr);
+            LineTo(dc, x, q.bottom);
+            MoveToEx(dc, q.left, y, nullptr);
+            LineTo(dc, q.right, y);
+        }
+        SelectObject(dc, op);
+        DeleteObject(thin);
+        HBRUSH hb = CreateSolidBrush(th.accent);
+        SelectObject(dc, hb);
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        int hs = S(5), mx = (q.left + q.right) / 2, my = (q.top + q.bottom) / 2;
+        POINT hp[8] = {{q.left, q.top}, {mx, q.top}, {q.right, q.top}, {q.right, my},
+                       {q.right, q.bottom}, {mx, q.bottom}, {q.left, q.bottom}, {q.left, my}};
+        for (auto& p : hp) Rectangle(dc, p.x - hs, p.y - hs, p.x + hs + 2, p.y + hs + 2);
+        SelectObject(dc, ob);
+        DeleteObject(hb);
+        // size in picture pixels
+        wchar_t sz[64];
+        swprintf(sz, 64, L"%d × %d", (int)lround((c.r - c.l) * c.img->w), (int)lround((c.b - c.t) * c.img->h));
+        HFONT of = (HFONT)SelectObject(dc, g.font);
+        RECT tr{q.left, q.top - S(22), q.right, q.top - S(2)};
+        if (tr.top < 0) tr = {q.left, q.top + S(4), q.right, q.top + S(24)};
+        SetTextColor(dc, th.text);
+        DrawTextW(dc, sz, -1, &tr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        SelectObject(dc, of);
+    }
+    // bottom bar
+    HFONT of = (HFONT)SelectObject(dc, g.font);
+    SetBkMode(dc, TRANSPARENT);
+    for (int i = 0; i < 6; i++) {
+        bool on = c.aspect == i;
+        RoundBox(dc, c.asp[i], on ? th.accent : th.panel, on ? th.accent : th.border, S(16));
+        SetTextColor(dc, on ? th.accent_text : th.text);
+        const wchar_t* name = i == 0 ? TRW(L"Свободно") : i == 5 ? TRW(L"Как у картинки") : kAspectNames[i];
+        DrawTextW(dc, name, -1, &c.asp[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    const wchar_t* bt[3] = {TRW(L"Сбросить"), TRW(L"Отмена"), TRW(L"Готово")};
+    for (int i = 0; i < 3; i++) {
+        bool primary = i == 2;
+        RoundBox(dc, c.btn[i], primary ? th.accent : th.panel, primary ? th.accent : th.border, S(8));
+        SetTextColor(dc, primary ? th.accent_text : th.text);
+        DrawTextW(dc, bt[i], -1, &c.btn[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(dc, of);
+    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, obm);
+    DeleteObject(bm);
+    DeleteDC(dc);
+}
+
+// Applies the crop to the layer so the part that stays keeps its place and size in the video.
+void CropFinish(bool apply) {
+    CropEditor& c = g_crop;
+    if (apply && c.layer >= 0 && c.layer < g_ovl.Count() && g_ovl.Image(c.layer) == c.img) {
+        OverlayLayer L = g_ovl.Get(c.layer);
+        int fw, fh;
+        FrameSize(fw, fh);
+        double mn = std::min(fw, fh);
+        double ow = std::max(1e-6, L.crop_r - L.crop_l), nw = std::max(1e-6, c.r - c.l);
+        double k = L.size * mn / (ow * c.img->w);  // video pixels per picture pixel
+        double u = ((c.l + c.r) / 2 - (L.crop_l + L.crop_r) / 2) * c.img->w * k;
+        double v = ((c.t + c.b) / 2 - (L.crop_t + L.crop_b) / 2) * c.img->h * k;
+        double rad = L.rot * 3.14159265358979 / 180;
+        L.cx += (u * cos(rad) - v * sin(rad)) / fw;
+        L.cy += (u * sin(rad) + v * cos(rad)) / fh;
+        L.size = std::max(0.02, k * nw * c.img->w / mn);
+        L.crop_l = c.l;
+        L.crop_t = c.t;
+        L.crop_r = c.r;
+        L.crop_b = c.b;
+        g_ovl.Set(c.layer, L);
+        SaveOverlays();
+    }
+    EnableWindow(g.wnd, TRUE);
+    HWND w = c.wnd;
+    c.wnd = nullptr;
+    c.img.reset();
+    c.base.clear();
+    c.bw = c.bh = 0;
+    if (w) DestroyWindow(w);
+    SetForegroundWindow(g.wnd);
+    OverlayChanged();
+}
+
+int CropHitEdges(POINT p) {
+    RECT q = CropScreenRect();
+    int tol = S(9), f = 0;
+    bool inx = p.x >= q.left - tol && p.x <= q.right + tol, iny = p.y >= q.top - tol && p.y <= q.bottom + tol;
+    if (iny && abs(p.x - q.left) <= tol) f |= 1;
+    if (inx && abs(p.y - q.top) <= tol) f |= 2;
+    if (iny && abs(p.x - q.right) <= tol) f |= 4;
+    if (inx && abs(p.y - q.bottom) <= tol) f |= 8;
+    if (!f && PtInRect(&q, p)) f = 16;
+    return f;
+}
+
+LRESULT CALLBACK CropProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    CropEditor& c = g_crop;
+    if (!c.wnd && c.img && m != WM_NCDESTROY && m != WM_DESTROY) c.wnd = w;  // messages that arrive while it is being created
+    switch (m) {
+    case WM_SIZE:
+        if (c.img) CropLayout();
+        InvalidateRect(w, nullptr, FALSE);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mm = (MINMAXINFO*)lp;
+        mm->ptMinTrackSize = {S(720), S(420)};
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(w, &ps);
+        PaintCrop(dc);
+        EndPaint(w, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT p{(short)LOWORD(lp), (short)HIWORD(lp)};
+        for (int i = 0; i < 6; i++)
+            if (PtInRect(&c.asp[i], p)) {
+                c.aspect = i;
+                CropApplyAspect();
+                InvalidateRect(w, nullptr, FALSE);
+                return 0;
+            }
+        if (PtInRect(&c.btn[0], p)) {  // reset
+            c.l = c.t = 0;
+            c.r = c.b = 1;
+            c.aspect = 0;
+            InvalidateRect(w, nullptr, FALSE);
+            return 0;
+        }
+        if (PtInRect(&c.btn[1], p)) { CropFinish(false); return 0; }
+        if (PtInRect(&c.btn[2], p)) { CropFinish(true); return 0; }
+        int f = CropHitEdges(p);
+        if (!f) {
+            if (!PtInRect(&c.img_rc, p)) return 0;
+            f = 32;  // draw a new rectangle from here
+        }
+        c.drag = f;
+        c.p0 = p;
+        c.l0 = c.l;
+        c.t0 = c.t;
+        c.r0 = c.r;
+        c.b0 = c.b;
+        SetCapture(w);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!c.drag) return 0;
+        POINT p{(short)LOWORD(lp), (short)HIWORD(lp)};
+        double iw = c.img_rc.right - c.img_rc.left, ih = c.img_rc.bottom - c.img_rc.top;
+        double fx = std::max(0.0, std::min(1.0, (p.x - c.img_rc.left) / iw));
+        double fy = std::max(0.0, std::min(1.0, (p.y - c.img_rc.top) / ih));
+        const double mins = 0.02;
+        double a = CropTargetAspect();
+        double W = c.img->w, H = c.img->h;
+        if (c.drag == 16) {  // move
+            double dx = (p.x - c.p0.x) / iw, dy = (p.y - c.p0.y) / ih;
+            double cw = c.r0 - c.l0, ch = c.b0 - c.t0;
+            c.l = std::max(0.0, std::min(1 - cw, c.l0 + dx));
+            c.t = std::max(0.0, std::min(1 - ch, c.t0 + dy));
+            c.r = c.l + cw;
+            c.b = c.t + ch;
+        } else if (c.drag == 32) {  // new rectangle
+            double ax = std::max(0.0, std::min(1.0, (c.p0.x - c.img_rc.left) / iw));
+            double ay = std::max(0.0, std::min(1.0, (c.p0.y - c.img_rc.top) / ih));
+            double cw = fabs(fx - ax), ch = fabs(fy - ay);
+            if (a > 0) {  // keep the ratio, follow the larger movement
+                if (cw * W / (ch * H + 1e-9) > a) ch = cw * W / a / H; else cw = ch * H * a / W;
+            }
+            double nl = fx < ax ? ax - cw : ax, nt = fy < ay ? ay - ch : ay;
+            if (cw > mins && ch > mins && nl >= 0 && nt >= 0 && nl + cw <= 1.0001 && nt + ch <= 1.0001) {
+                c.l = nl;
+                c.t = nt;
+                c.r = nl + cw;
+                c.b = nt + ch;
+            }
+        } else {  // edges / corners
+            double nl = c.l0, nt = c.t0, nr = c.r0, nb = c.b0;
+            if (c.drag & 1) nl = std::min(fx, nr - mins);
+            if (c.drag & 4) nr = std::max(fx, nl + mins);
+            if (c.drag & 2) nt = std::min(fy, nb - mins);
+            if (c.drag & 8) nb = std::max(fy, nt + mins);
+            if (a > 0) {
+                double cw = (nr - nl) * W, ch = (nb - nt) * H;
+                bool horiz = (c.drag & 5) != 0, vert = (c.drag & 10) != 0;
+                if (horiz && !vert) ch = cw / a;
+                else if (vert && !horiz) cw = ch * a;
+                else if (cw / ch > a) ch = cw / a;
+                else cw = ch * a;
+                // anchor the opposite side
+                if (c.drag & 1) nl = nr - cw / W; else nr = nl + cw / W;
+                if (c.drag & 2) nt = nb - ch / H; else if (c.drag & 8) nb = nt + ch / H;
+                else { double my = (c.t0 + c.b0) / 2; nt = my - ch / H / 2; nb = my + ch / H / 2; }
+                if (!horiz) { double mx = (c.l0 + c.r0) / 2; nl = mx - cw / W / 2; nr = mx + cw / W / 2; }
+                if (nl < 0 || nt < 0 || nr > 1.0001 || nb > 1.0001) return 0;  // would leave the picture
+            }
+            c.l = nl;
+            c.t = nt;
+            c.r = nr;
+            c.b = nb;
+        }
+        InvalidateRect(w, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (c.drag) {
+            c.drag = 0;
+            ReleaseCapture();
+        }
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT p;
+            GetCursorPos(&p);
+            ScreenToClient(w, &p);
+            int f = c.drag ? c.drag : CropHitEdges(p);
+            LPCWSTR cur = IDC_ARROW;
+            if (f == 16) cur = IDC_SIZEALL;
+            else if (f == 32 || (!f && PtInRect(&c.img_rc, p))) cur = IDC_CROSS;
+            else if (f == 1 || f == 4) cur = IDC_SIZEWE;
+            else if (f == 2 || f == 8) cur = IDC_SIZENS;
+            else if (f == 3 || f == 12) cur = IDC_SIZENWSE;
+            else if (f == 6 || f == 9) cur = IDC_SIZENESW;
+            for (auto& r : c.btn)
+                if (PtInRect(&r, p)) cur = IDC_HAND;
+            for (auto& r : c.asp)
+                if (PtInRect(&r, p)) cur = IDC_HAND;
+            SetCursor(LoadCursorW(nullptr, cur));
+            return TRUE;
+        }
+        break;
+    case WM_KEYDOWN:
+        if (wp == VK_RETURN) CropFinish(true);
+        else if (wp == VK_ESCAPE) CropFinish(false);
+        return 0;
+    case WM_CLOSE:
+        CropFinish(false);
+        return 0;
+    }
+    return DefWindowProcW(w, m, wp, lp);
+}
+
+void OpenCropEditor(int layer) {
+    if (g_crop.wnd || layer < 0 || layer >= g_ovl.Count()) return;
+    auto img = g_ovl.Image(layer);
+    if (!img || img->frames.empty()) return;
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{sizeof wc};
+        wc.lpfnWndProc = CropProc;
+        wc.hInstance = g.inst;
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hIcon = LoadIconW(g.inst, MAKEINTRESOURCEW(1));
+        wc.lpszClassName = L"PhoneCamCrop";
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+    CropEditor& c = g_crop;
+    OverlayLayer L = g_ovl.Get(layer);
+    c.layer = layer;
+    c.img = img;
+    c.l = L.crop_l;
+    c.t = L.crop_t;
+    c.r = L.crop_r;
+    c.b = L.crop_b;
+    c.aspect = 0;
+    c.drag = 0;
+    RECT mr;
+    GetWindowRect(g.wnd, &mr);
+    int ww = S(820), wh = S(640);
+    c.wnd = CreateWindowExW(0, L"PhoneCamCrop", (std::wstring(TRW(L"Обрезка картинки")) + L" - " + LayerName(layer)).c_str(),
+                            WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX, (mr.left + mr.right - ww) / 2, (mr.top + mr.bottom - wh) / 2,
+                            ww, wh, g.wnd, nullptr, g.inst, nullptr);
+    ApplyTitleBarTheme(c.wnd);
+    CropLayout();
+    EnableWindow(g.wnd, FALSE);  // modal
+    ShowWindow(c.wnd, SW_SHOW);
+    SetFocus(c.wnd);
 }
 
 bool OverlayContextMenu(POINT p) {
@@ -1852,6 +2289,7 @@ bool OverlayContextMenu(POINT p) {
             AppendMenuW(pl, MF_STRING, IDM_OV_PLACE0 + k, names[k]);
             if (k == 2 || k == 5) AppendMenuW(pl, MF_SEPARATOR, 0, nullptr);
         }
+        AppendMenuW(m, MF_STRING, IDM_OV_CROP, TRW(L"Обрезать…"));
         AppendMenuW(m, MF_POPUP, (UINT_PTR)pl, TRW(L"Расположить"));
         AppendMenuW(m, MF_POPUP, (UINT_PTR)op, TRW(L"Прозрачность"));
         AppendMenuW(m, MF_STRING | (l.rot == 0 ? MF_GRAYED : 0), IDM_OV_ROT0, TRW(L"Убрать поворот"));
@@ -1877,6 +2315,7 @@ bool OverlayContextMenu(POINT p) {
     switch (cmd) {
     case 0: return true;
     case IDM_OV_ADD: AddOverlayDialog(); return true;
+    case IDM_OV_CROP: OpenCropEditor(sel); return true;
     case IDM_OV_FRONT: g_ovl.MoveTo(sel, n - 1); g.ov_sel = n - 1; break;
     case IDM_OV_UP: g_ovl.MoveTo(sel, sel + 1); g.ov_sel = std::min(n - 1, sel + 1); break;
     case IDM_OV_DOWN: g_ovl.MoveTo(sel, sel - 1); g.ov_sel = std::max(0, sel - 1); break;
@@ -2571,6 +3010,23 @@ LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             return TrackbarCustomDraw((NMCUSTOMDRAW*)lp);
         return 0;
     }
+    case WM_LBUTTONDBLCLK: {
+        POINT p{(short)LOWORD(lp), (short)HIWORD(lp)};
+        RECT img;
+        if (PreviewImageRect(img) && PtInRect(&img, p)) {
+            int fw, fh;
+            FrameSize(fw, fh);
+            int hit = g_ovl.HitTest((double)(p.x - img.left) / (img.right - img.left),
+                                    (double)(p.y - img.top) / (img.bottom - img.top), fw, fh);
+            if (hit >= 0) {
+                g.ov_sel = hit;
+                OpenCropEditor(hit);
+                return 0;
+            }
+        }
+        if (OverlayMouseDown(p)) return 0;
+        break;
+    }
     case WM_LBUTTONDOWN: {
         POINT p{(short)LOWORD(lp), (short)HIWORD(lp)};
         if (OverlayMouseDown(p)) return 0;
@@ -2912,6 +3368,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     wc.hIconSm = wc.hIcon;
     wc.lpszClassName = L"PhoneCamWnd";
+    wc.style = CS_DBLCLKS;  // double click on a picture overlay opens the crop editor
     RegisterClassExW(&wc);
     WNDCLASSEXW sl{sizeof sl};
     sl.lpfnWndProc = SliderProc;
