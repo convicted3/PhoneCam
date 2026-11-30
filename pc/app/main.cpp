@@ -1868,7 +1868,8 @@ void CropLayout() {
         c.bw = w;
         c.bh = h;
         c.base.assign((size_t)w * h * 4, 0);
-        const std::vector<uint8_t>& src = c.img->frames[0];
+        std::vector<uint8_t> src;
+        c.img->Expand(0, src);
         int cell = S(8);
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++) {

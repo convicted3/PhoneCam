@@ -1,16 +1,16 @@
 **Русский · English · Українська**
 
 ### Что нового
-- Картинки и GIF поверх видео, как в OBS: кнопка «+ Картинка / GIF» на превью или перетащи файл. Двигай мышкой (липнет к краям и центру), размер - за уголки или колесом, поворот - за кружок сверху, обрезка - двойным кликом (отдельный редактор с выбором области). Расположить по центру/в углах/по краям, прозрачность, скрыть/удалить - правой кнопкой. Видно в вебке во всех программах.
-- Удаление плагина OBS: `Uninstall OBS plugin.bat`.
+- Картинки и GIF поверх видео стали намного легче: вебка больше не теряет FPS, когда GIF растянута на весь кадр (рисование в 5-10 раз быстрее, крупные картинки рисуются в несколько потоков).
+- GIF занимают в памяти в 10-100 раз меньше, длинные анимации играют целиком (раньше обрезались на 600 кадрах).
 
 ### What's new
-- Pictures and GIFs on top of the video, like in OBS: the "+ Picture / GIF" button on the preview, or drop a file. Drag to move (snaps to the edges and centre), resize with the corners or the mouse wheel, rotate with the circle on top, crop with a double click (a separate editor to pick the area). Position at the centre/corners/edges, opacity, hide/delete - right click. Visible in the webcam in every app.
-- OBS plugin uninstaller: `Uninstall OBS plugin.bat`.
+- Pictures and GIFs on top of the video are much lighter: the webcam no longer loses FPS when a GIF fills the frame (drawing is 5-10x faster, big pictures are drawn on several threads).
+- GIFs take 10-100x less memory, long animations play in full (they used to stop at 600 frames).
 
 ### Що нового
-- Картинки та GIF поверх відео, як в OBS: кнопка «+ Картинка / GIF» на превʼю або перетягни файл. Рухай мишкою (липне до країв і центру), розмір - за кутики або колесом, поворот - за кружок зверху, обрізка - подвійним кліком (окремий редактор із вибором області). Розташувати по центру/в кутах/по краях, прозорість, сховати/видалити - правою кнопкою. Видно у вебці в усіх програмах.
-- Видалення плагіна OBS: `Uninstall OBS plugin.bat`.
+- Картинки та GIF поверх відео стали набагато легшими: вебка більше не втрачає FPS, коли GIF розтягнута на весь кадр (малювання у 5-10 разів швидше, великі картинки малюються в кілька потоків).
+- GIF займають у памʼяті в 10-100 разів менше, довгі анімації грають повністю (раніше обрізалися на 600 кадрах).
 
 | | |
 |---|---|
