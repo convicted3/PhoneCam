@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -25,6 +26,7 @@
 #include "../core/qr.h"
 #include "../core/web_link.h"
 #include "../core/i18n.h"
+#include "../core/overlay.h"
 
 using namespace phonecam;
 
@@ -64,6 +66,8 @@ using scCreateCamera_t = void*(__cdecl*)(int, int, float);
 using scDeleteCamera_t = void(__cdecl*)(void*);
 using scSendFrame_t = void(__cdecl*)(void*, const void*);
 using scIsConnected_t = bool(__cdecl*)(void*);
+
+phonecam::Overlays g_ovl;  // pictures drawn into the video
 
 struct App {
     HINSTANCE inst{};
@@ -123,6 +127,11 @@ struct App {
     std::vector<uint8_t> pbuf;
     int pw = 0, ph = 0;
     int src_w = 0, src_h = 0;
+    // picture overlays (edited on the preview)
+    int ov_sel = -1;                 // selected layer
+    int ov_drag = 0;                 // 0 none, 1 move, 2 scale, 3 rotate
+    POINT ov_p0{};                   // mouse at drag start
+    double ov_cx0 = 0, ov_cy0 = 0, ov_size0 = 0, ov_rot0 = 0;
     std::atomic<bool> frame_pending{false};
     DWORD last_preview = 0;
 
@@ -472,6 +481,8 @@ void ConvertLoop() {
             h = g_slot.h;
             g_slot.fresh = false;
         }
+        if (g_ovl.AnyVisible())
+            g_ovl.Compose(local.data(), w, local.data() + (size_t)w * h, w, w, h, (int64_t)GetTickCount64());
         Frame f;
         f.width = w;
         f.height = h;
@@ -1459,7 +1470,433 @@ void PaintTgPairing(HDC dc, RECT r) {
     SelectObject(dc, old);
 }
 
-void PaintPreview(HDC dc) {
+// ---------- picture overlays: storage + editing on the preview ----------
+std::wstring OverlayDir() {
+    std::wstring d = g.ini.substr(0, g.ini.find_last_of(L"\\/")) + L"\\overlays";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d;
+}
+
+void SaveOverlays() {
+    const wchar_t* sec = L"overlays";
+    WritePrivateProfileStringW(sec, nullptr, nullptr, g.ini.c_str());  // clear the section
+    int n = g_ovl.Count();
+    WritePrivateProfileStringW(sec, L"count", std::to_wstring(n).c_str(), g.ini.c_str());
+    for (int i = 0; i < n; i++) {
+        OverlayLayer l = g_ovl.Get(i);
+        wchar_t v[1200];
+        swprintf(v, 1200, L"%.5f|%.5f|%.5f|%.3f|%.3f|%d|%ls", l.cx, l.cy, l.size, l.rot, l.opacity, l.visible ? 1 : 0,
+                 l.file.c_str());
+        WritePrivateProfileStringW(sec, (L"o" + std::to_wstring(i)).c_str(), v, g.ini.c_str());
+    }
+}
+
+void LoadOverlays() {
+    int n = GetPrivateProfileIntW(L"overlays", L"count", 0, g.ini.c_str());
+    for (int i = 0; i < n && i < 64; i++) {
+        wchar_t v[1200] = L"";
+        GetPrivateProfileStringW(L"overlays", (L"o" + std::to_wstring(i)).c_str(), L"", v, 1200, g.ini.c_str());
+        OverlayLayer l;
+        int vis = 1, pos = 0;
+        if (swscanf(v, L"%lf|%lf|%lf|%lf|%lf|%d|%n", &l.cx, &l.cy, &l.size, &l.rot, &l.opacity, &vis, &pos) < 6 || !pos)
+            continue;
+        l.file = v + pos;
+        l.visible = vis != 0;
+        auto img = std::make_shared<OverlayImage>();
+        std::wstring err;
+        if (LoadOverlayImage(l.file, *img, err)) g_ovl.Add(l, img);
+        else Log("overlay not loaded: " + U8(l.file));
+    }
+}
+
+// The preview image rectangle on screen (empty if there is no picture).
+bool PreviewImageRect(RECT& r) {
+    std::lock_guard<std::mutex> lk(g.pmu);
+    if (g.pw <= 0 || g.ph <= 0 || g.src_w <= 0) return false;
+    int aw = g.preview_rc.right - g.preview_rc.left, ah = g.preview_rc.bottom - g.preview_rc.top;
+    r.left = g.preview_rc.left + (aw - g.pw) / 2;
+    r.top = g.preview_rc.top + (ah - g.ph) / 2;
+    r.right = r.left + g.pw;
+    r.bottom = r.top + g.ph;
+    return true;
+}
+
+void FrameSize(int& w, int& h) {
+    std::lock_guard<std::mutex> lk(g.pmu);
+    w = g.src_w > 0 ? g.src_w : 1280;
+    h = g.src_h > 0 ? g.src_h : 720;
+}
+
+// corners of a layer in screen pixels (TL, TR, BR, BL)
+void OverlayScreenCorners(int i, const RECT& img, POINT pts[4]) {
+    int fw, fh;
+    FrameSize(fw, fh);
+    double xy[8];
+    g_ovl.Corners(i, fw, fh, xy);
+    double sx = (double)(img.right - img.left) / fw, sy = (double)(img.bottom - img.top) / fh;
+    for (int k = 0; k < 4; k++) pts[k] = {img.left + (LONG)lround(xy[2 * k] * sx), img.top + (LONG)lround(xy[2 * k + 1] * sy)};
+}
+
+POINT RotateHandle(const POINT c[4]) {
+    // above the middle of the top edge, pointing away from the centre
+    double mx = (c[0].x + c[1].x) / 2.0, my = (c[0].y + c[1].y) / 2.0;
+    double cx = (c[0].x + c[2].x) / 2.0, cy = (c[0].y + c[2].y) / 2.0;
+    double dx = mx - cx, dy = my - cy, len = std::max(1.0, sqrt(dx * dx + dy * dy));
+    return {(LONG)lround(mx + dx / len * S(26)), (LONG)lround(my + dy / len * S(26))};
+}
+
+RECT AddButtonRect(const RECT& img) { return {img.left + S(10), img.top + S(10), img.left + S(10) + S(150), img.top + S(10) + S(28)}; }
+
+void PaintOverlayUi(HDC dc, const RECT& img) {
+    const Theme& t = T();
+    // "+ picture" button
+    RECT b = AddButtonRect(img);
+    RoundBox(dc, b, t.panel, t.border, S(14));
+    SetBkMode(dc, TRANSPARENT);
+    HFONT of = (HFONT)SelectObject(dc, g.font);
+    SetTextColor(dc, t.text);
+    DrawTextW(dc, TRW(L"+ Картинка / GIF"), -1, &b, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    int sel = g.ov_sel;
+    if (sel >= 0 && sel < g_ovl.Count()) {
+        POINT c[4];
+        OverlayScreenCorners(sel, img, c);
+        HPEN pen = Pen(t.accent, std::max(1, S(2)));
+        HGDIOBJ op = SelectObject(dc, pen);
+        POINT loop[5] = {c[0], c[1], c[2], c[3], c[0]};
+        Polyline(dc, loop, 5);
+        POINT rh = RotateHandle(c);
+        POINT mid{(c[0].x + c[1].x) / 2, (c[0].y + c[1].y) / 2};
+        MoveToEx(dc, mid.x, mid.y, nullptr);
+        LineTo(dc, rh.x, rh.y);
+        HBRUSH fill = CreateSolidBrush(t.accent);
+        HGDIOBJ ob = SelectObject(dc, fill);
+        int hs = S(5);
+        for (auto& p : c) Rectangle(dc, p.x - hs, p.y - hs, p.x + hs + 1, p.y + hs + 1);
+        Ellipse(dc, rh.x - hs - 1, rh.y - hs - 1, rh.x + hs + 2, rh.y + hs + 2);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(fill);
+        DeleteObject(pen);
+        // hint strip
+        RECT hr{img.left, img.bottom - S(26), img.right, img.bottom};
+        HBRUSH hb = CreateSolidBrush(RGB(0, 0, 0));
+        FillRect(dc, &hr, hb);
+        DeleteObject(hb);
+        SetTextColor(dc, RGB(230, 230, 230));
+        DrawTextW(dc, TRW(L"Тяни - двигать • уголки - размер • кружок - поворот (Shift - по 15°) • колесо - размер • ПКМ - меню • Del - удалить"),
+                  -1, &hr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    SelectObject(dc, of);
+}
+
+double Dist(double ax, double ay, double bx, double by) { return sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)); }
+
+void AddOverlayFile(const std::wstring& src, double cx, double cy) {
+    // keep a private copy so the overlay survives moving or deleting the original
+    std::wstring name = src.substr(src.find_last_of(L"\\/") + 1);
+    std::wstring dst = OverlayDir() + L"\\" + std::to_wstring(GetTickCount64()) + L"_" + name;
+    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) dst = src;
+    auto img = std::make_shared<OverlayImage>();
+    std::wstring err;
+    if (!LoadOverlayImage(dst, *img, err)) {
+        if (dst != src) DeleteFileW(dst.c_str());
+        MessageBoxW(g.wnd, (std::wstring(TRW(L"Не получилось открыть картинку: ")) + name).c_str(), L"PhoneCam",
+                    MB_ICONWARNING);
+        return;
+    }
+    int fw, fh;
+    FrameSize(fw, fh);
+    OverlayLayer l;
+    l.file = dst;
+    l.cx = cx;
+    l.cy = cy;
+    // natural size if it is small, otherwise about a third of the frame
+    l.size = std::min(0.35, std::max(0.05, (double)img->w / std::min(fw, fh)));
+    g.ov_sel = g_ovl.Add(l, img);
+    SaveOverlays();
+    InvalidateRect(g.wnd, &g.preview_rc, FALSE);
+}
+
+void AddOverlayDialog() {
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW of{};
+    of.lStructSize = sizeof of;
+    of.hwndOwner = g.wnd;
+    std::wstring filter = std::wstring(TRW(L"Картинки и GIF")) + L" (*.png;*.jpg;*.gif;*.webp;*.bmp)";
+    filter.push_back(L'\0');
+    filter += L"*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.tif;*.tiff;*.ico";
+    filter.push_back(L'\0');
+    filter.push_back(L'\0');
+    of.lpstrFilter = filter.c_str();
+    of.lpstrFile = file;
+    of.nMaxFile = MAX_PATH;
+    of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&of)) AddOverlayFile(file, 0.5, 0.5);
+}
+
+void OverlayChanged() {
+    InvalidateRect(g.wnd, &g.preview_rc, FALSE);
+}
+
+// What is under the mouse: 1 move (inside the selection), 2 scale (corner), 3 rotate (handle), 0 nothing.
+int OverlayHandleAt(POINT p, const RECT& img) {
+    int sel = g.ov_sel;
+    if (sel < 0 || sel >= g_ovl.Count()) return 0;
+    POINT c[4];
+    OverlayScreenCorners(sel, img, c);
+    POINT rh = RotateHandle(c);
+    int tol = S(9);
+    if (Dist(p.x, p.y, rh.x, rh.y) <= tol) return 3;
+    for (auto& q : c)
+        if (Dist(p.x, p.y, q.x, q.y) <= tol) return 2;
+    int fw, fh;
+    FrameSize(fw, fh);
+    double fx = (double)(p.x - img.left) / (img.right - img.left), fy = (double)(p.y - img.top) / (img.bottom - img.top);
+    return g_ovl.HitTest(fx, fy, fw, fh) == sel ? 1 : 0;
+}
+
+bool OverlayMouseDown(POINT p) {
+    RECT img;
+    if (!PreviewImageRect(img) || !PtInRect(&img, p)) return false;
+    SetFocus(g.wnd);
+    RECT ab = AddButtonRect(img);
+    if (PtInRect(&ab, p)) {
+        AddOverlayDialog();
+        return true;
+    }
+    int mode = OverlayHandleAt(p, img);
+    if (!mode) {
+        int fw, fh;
+        FrameSize(fw, fh);
+        double fx = (double)(p.x - img.left) / (img.right - img.left), fy = (double)(p.y - img.top) / (img.bottom - img.top);
+        g.ov_sel = g_ovl.HitTest(fx, fy, fw, fh);
+        mode = g.ov_sel >= 0 ? 1 : 0;
+    }
+    OverlayChanged();
+    if (!mode) return true;
+    OverlayLayer l = g_ovl.Get(g.ov_sel);
+    g.ov_drag = mode;
+    g.ov_p0 = p;
+    g.ov_cx0 = l.cx;
+    g.ov_cy0 = l.cy;
+    g.ov_size0 = l.size;
+    g.ov_rot0 = l.rot;
+    SetCapture(g.wnd);
+    return true;
+}
+
+void OverlayMouseMove(POINT p, bool shift) {
+    if (!g.ov_drag || g.ov_sel < 0) return;
+    RECT img;
+    if (!PreviewImageRect(img)) return;
+    OverlayLayer l = g_ovl.Get(g.ov_sel);
+    double iw = img.right - img.left, ih = img.bottom - img.top;
+    double ccx = img.left + g.ov_cx0 * iw, ccy = img.top + g.ov_cy0 * ih;  // centre on screen
+    if (g.ov_drag == 1) {
+        l.cx = std::max(-0.5, std::min(1.5, g.ov_cx0 + (p.x - g.ov_p0.x) / iw));
+        l.cy = std::max(-0.5, std::min(1.5, g.ov_cy0 + (p.y - g.ov_p0.y) / ih));
+    } else if (g.ov_drag == 2) {
+        double d0 = std::max(2.0, Dist(g.ov_p0.x, g.ov_p0.y, ccx, ccy));
+        l.size = std::max(0.02, std::min(4.0, g.ov_size0 * Dist(p.x, p.y, ccx, ccy) / d0));
+    } else {
+        double a0 = atan2(g.ov_p0.y - ccy, g.ov_p0.x - ccx), a1 = atan2(p.y - ccy, p.x - ccx);
+        double r = g.ov_rot0 + (a1 - a0) * 180 / 3.14159265358979;
+        r = fmod(fmod(r, 360) + 540, 360) - 180;
+        if (shift) r = lround(r / 15) * 15.0;
+        if (fabs(r) < 2 && !shift) r = 0;  // easy to get back to straight
+        l.rot = r;
+    }
+    g_ovl.Set(g.ov_sel, l);
+    OverlayChanged();
+}
+
+void OverlayMouseUp() {
+    if (!g.ov_drag) return;
+    g.ov_drag = 0;
+    ReleaseCapture();
+    SaveOverlays();
+}
+
+bool OverlayWheel(POINT screen_pt, int delta) {
+    POINT p = screen_pt;
+    ScreenToClient(g.wnd, &p);
+    RECT img;
+    if (g.ov_sel < 0 || !PreviewImageRect(img) || !PtInRect(&img, p)) return false;
+    OverlayLayer l = g_ovl.Get(g.ov_sel);
+    l.size = std::max(0.02, std::min(4.0, l.size * pow(1.08, delta / 120.0)));
+    g_ovl.Set(g.ov_sel, l);
+    SaveOverlays();
+    OverlayChanged();
+    return true;
+}
+
+bool OverlayKey(WPARAM vk) {
+    if (g.ov_sel < 0 || g.ov_sel >= g_ovl.Count()) return false;
+    if (vk == VK_DELETE) {
+        g_ovl.Remove(g.ov_sel);
+        g.ov_sel = -1;
+        SaveOverlays();
+        OverlayChanged();
+        return true;
+    }
+    if (vk == VK_ESCAPE) {
+        g.ov_sel = -1;
+        OverlayChanged();
+        return true;
+    }
+    int dx = vk == VK_LEFT ? -1 : vk == VK_RIGHT ? 1 : 0, dy = vk == VK_UP ? -1 : vk == VK_DOWN ? 1 : 0;
+    if (!dx && !dy) return false;
+    int fw, fh;
+    FrameSize(fw, fh);
+    double step = (GetKeyState(VK_SHIFT) < 0) ? 10 : 1;
+    OverlayLayer l = g_ovl.Get(g.ov_sel);
+    l.cx += dx * step / fw;
+    l.cy += dy * step / fh;
+    g_ovl.Set(g.ov_sel, l);
+    SaveOverlays();
+    OverlayChanged();
+    return true;
+}
+
+enum { IDM_OV_ADD = 41000, IDM_OV_FRONT, IDM_OV_UP, IDM_OV_DOWN, IDM_OV_BACK, IDM_OV_ROT0, IDM_OV_HIDE, IDM_OV_DEL,
+       IDM_OV_CLEAR, IDM_OV_OP100, IDM_OV_OP75, IDM_OV_OP50, IDM_OV_OP25, IDM_OV_LAYER0 = 41100 };
+
+std::wstring LayerName(int i) {
+    std::wstring f = g_ovl.Get(i).file;
+    f = f.substr(f.find_last_of(L"\\/") + 1);
+    size_t us = f.find(L'_');  // drop our time prefix
+    if (us != std::wstring::npos && us > 0 && iswdigit(f[0])) f = f.substr(us + 1);
+    return f;
+}
+
+bool OverlayContextMenu(POINT p) {
+    RECT img;
+    if (!PreviewImageRect(img) || !PtInRect(&img, p)) return false;
+    int fw, fh;
+    FrameSize(fw, fh);
+    double fx = (double)(p.x - img.left) / (img.right - img.left), fy = (double)(p.y - img.top) / (img.bottom - img.top);
+    int hit = g_ovl.HitTest(fx, fy, fw, fh);
+    if (hit >= 0) g.ov_sel = hit;
+    OverlayChanged();
+    HMENU m = CreatePopupMenu();
+    if (hit >= 0) {
+        OverlayLayer l = g_ovl.Get(hit);
+        HMENU op = CreatePopupMenu();
+        const int ops[4] = {100, 75, 50, 25};
+        for (int k = 0; k < 4; k++)
+            AppendMenuW(op, MF_STRING | (lround(l.opacity * 100) == ops[k] ? MF_CHECKED : 0), IDM_OV_OP100 + k,
+                        (std::to_wstring(ops[k]) + L"%").c_str());
+        AppendMenuW(m, MF_STRING, IDM_OV_FRONT, TRW(L"На передний план"));
+        AppendMenuW(m, MF_STRING, IDM_OV_UP, TRW(L"Выше"));
+        AppendMenuW(m, MF_STRING, IDM_OV_DOWN, TRW(L"Ниже"));
+        AppendMenuW(m, MF_STRING, IDM_OV_BACK, TRW(L"На задний план"));
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)op, TRW(L"Прозрачность"));
+        AppendMenuW(m, MF_STRING | (l.rot == 0 ? MF_GRAYED : 0), IDM_OV_ROT0, TRW(L"Убрать поворот"));
+        AppendMenuW(m, MF_STRING, IDM_OV_HIDE, TRW(L"Скрыть"));
+        AppendMenuW(m, MF_STRING, IDM_OV_DEL, TRW(L"Удалить"));
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(m, MF_STRING, IDM_OV_ADD, TRW(L"Добавить картинку / GIF…"));
+    int n = g_ovl.Count();
+    if (n > 0) {
+        HMENU lm = CreatePopupMenu();
+        for (int i = n - 1; i >= 0; i--)
+            AppendMenuW(lm, MF_STRING | (g_ovl.Get(i).visible ? MF_CHECKED : 0), IDM_OV_LAYER0 + i, LayerName(i).c_str());
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)lm, TRW(L"Картинки (показать / скрыть)"));
+        AppendMenuW(m, MF_STRING, IDM_OV_CLEAR, TRW(L"Удалить все картинки"));
+    }
+    POINT sp = p;
+    ClientToScreen(g.wnd, &sp);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, 0, g.wnd, nullptr);
+    DestroyMenu(m);
+    int sel = g.ov_sel;
+    OverlayLayer l = g_ovl.Get(sel);
+    switch (cmd) {
+    case 0: return true;
+    case IDM_OV_ADD: AddOverlayDialog(); return true;
+    case IDM_OV_FRONT: g_ovl.MoveTo(sel, n - 1); g.ov_sel = n - 1; break;
+    case IDM_OV_UP: g_ovl.MoveTo(sel, sel + 1); g.ov_sel = std::min(n - 1, sel + 1); break;
+    case IDM_OV_DOWN: g_ovl.MoveTo(sel, sel - 1); g.ov_sel = std::max(0, sel - 1); break;
+    case IDM_OV_BACK: g_ovl.MoveTo(sel, 0); g.ov_sel = 0; break;
+    case IDM_OV_ROT0: l.rot = 0; g_ovl.Set(sel, l); break;
+    case IDM_OV_HIDE: l.visible = false; g_ovl.Set(sel, l); g.ov_sel = -1; break;
+    case IDM_OV_DEL: g_ovl.Remove(sel); g.ov_sel = -1; break;
+    case IDM_OV_CLEAR:
+        if (MessageBoxW(g.wnd, TRW(L"Удалить все картинки с видео?"), L"PhoneCam", MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return true;
+        g_ovl.Clear();
+        g.ov_sel = -1;
+        break;
+    default:
+        if (cmd >= IDM_OV_OP100 && cmd <= IDM_OV_OP25) {
+            l.opacity = (100 - 25 * (cmd - IDM_OV_OP100)) / 100.0;
+            g_ovl.Set(sel, l);
+        } else if (cmd >= IDM_OV_LAYER0 && cmd < IDM_OV_LAYER0 + n) {
+            int i = cmd - IDM_OV_LAYER0;
+            OverlayLayer li = g_ovl.Get(i);
+            li.visible = !li.visible;
+            g_ovl.Set(i, li);
+            if (!li.visible && g.ov_sel == i) g.ov_sel = -1;
+        }
+    }
+    SaveOverlays();
+    OverlayChanged();
+    return true;
+}
+
+void OverlayDrop(HDROP drop) {
+    POINT p;
+    DragQueryPoint(drop, &p);
+    RECT img;
+    double cx = 0.5, cy = 0.5;
+    if (PreviewImageRect(img) && PtInRect(&img, p)) {
+        cx = (double)(p.x - img.left) / (img.right - img.left);
+        cy = (double)(p.y - img.top) / (img.bottom - img.top);
+    }
+    UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    for (UINT i = 0; i < n; i++) {
+        wchar_t f[MAX_PATH];
+        if (DragQueryFileW(drop, i, f, MAX_PATH)) AddOverlayFile(f, cx + i * 0.03, cy + i * 0.03);
+    }
+    DragFinish(drop);
+}
+
+LPCWSTR OverlayCursor(POINT p) {
+    RECT img;
+    if (!PreviewImageRect(img) || !PtInRect(&img, p)) return nullptr;
+    RECT ab = AddButtonRect(img);
+    if (PtInRect(&ab, p)) return IDC_HAND;
+    switch (g.ov_drag ? g.ov_drag : OverlayHandleAt(p, img)) {
+    case 1: return IDC_SIZEALL;
+    case 2: return IDC_SIZENWSE;
+    case 3: return IDC_CROSS;
+    }
+    return nullptr;
+}
+
+void PaintPreviewInner(HDC dc);
+
+// Draws the preview through an off-screen bitmap (no flicker under the overlay frame and handles).
+void PaintPreview(HDC wdc) {
+    RECT r = g.preview_rc;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    HDC dc = CreateCompatibleDC(wdc);
+    HBITMAP bm = CreateCompatibleBitmap(wdc, w, h);
+    HGDIOBJ ob = SelectObject(dc, bm);
+    SetViewportOrgEx(dc, -r.left, -r.top, nullptr);
+    PaintPreviewInner(dc);
+    RECT img;
+    if (PreviewImageRect(img)) PaintOverlayUi(dc, img);
+    SetViewportOrgEx(dc, 0, 0, nullptr);
+    BitBlt(wdc, r.left, r.top, w, h, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, ob);
+    DeleteObject(bm);
+    DeleteDC(dc);
+}
+
+void PaintPreviewInner(HDC dc) {
     const Theme& t = T();
     RECT r = g.preview_rc;
     HBRUSH bg = CreateSolidBrush(t.preview);
@@ -1985,6 +2422,8 @@ LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         ApplyTitleBarTheme();
         ApplyControlThemes();
         LoadSettings();
+        LoadOverlays();
+        DragAcceptFiles(w, TRUE);
         g.client.SetAdjust(g.adj);
         RefreshFpsList();
         StartCapsQuery();
@@ -2057,6 +2496,48 @@ LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             return TrackbarCustomDraw((NMCUSTOMDRAW*)lp);
         return 0;
     }
+    case WM_LBUTTONDOWN: {
+        POINT p{(short)LOWORD(lp), (short)HIWORD(lp)};
+        if (OverlayMouseDown(p)) return 0;
+        break;
+    }
+    case WM_MOUSEMOVE:
+        OverlayMouseMove({(short)LOWORD(lp), (short)HIWORD(lp)}, (wp & MK_SHIFT) != 0);
+        break;
+    case WM_LBUTTONUP:
+        OverlayMouseUp();
+        break;
+    case WM_CAPTURECHANGED:
+        if ((HWND)lp != w && g.ov_drag) {
+            g.ov_drag = 0;
+            SaveOverlays();
+        }
+        break;
+    case WM_RBUTTONUP: {
+        POINT p{(short)LOWORD(lp), (short)HIWORD(lp)};
+        if (OverlayContextMenu(p)) return 0;
+        break;
+    }
+    case WM_MOUSEWHEEL:
+        if (OverlayWheel({(short)LOWORD(lp), (short)HIWORD(lp)}, GET_WHEEL_DELTA_WPARAM(wp))) return 0;
+        break;
+    case WM_KEYDOWN:
+        if (OverlayKey(wp)) return 0;
+        break;
+    case WM_DROPFILES:
+        OverlayDrop((HDROP)wp);
+        return 0;
+    case WM_SETCURSOR:
+        if ((HWND)wp == w && LOWORD(lp) == HTCLIENT) {
+            POINT p;
+            GetCursorPos(&p);
+            ScreenToClient(w, &p);
+            if (LPCWSTR c = OverlayCursor(p)) {
+                SetCursor(LoadCursorW(nullptr, c));
+                return TRUE;
+            }
+        }
+        break;
     case WM_APP_FRAME:
         g.frame_pending = false;
         InvalidateRect(w, &g.preview_rc, FALSE);
@@ -2383,6 +2864,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.hwnd == w && g.ov_sel >= 0 && OverlayKey(msg.wParam)) continue;
         if (!IsDialogMessageW(w, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

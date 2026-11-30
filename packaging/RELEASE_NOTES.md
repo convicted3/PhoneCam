@@ -1,19 +1,16 @@
 **Русский · English · Українська**
 
 ### Что нового
-- Перевод на английский и украинский: программа для ПК (⚙ → «Язык»), плагин OBS (по языку OBS), приложение для Android, страница в Телеграме и бот (по языку телефона).
-- QR-код на ПК сразу открывает бота [@phonecamweb_bot](https://t.me/phonecamweb_bot).
-- Инструкция на трёх языках в архиве.
+- Картинки и GIF поверх видео, как в OBS: кнопка «+ Картинка / GIF» на превью или перетащи файл. Двигай мышкой, размер - за уголки или колесом, поворот - за кружок сверху. Прозрачность, слои, скрыть/удалить - правой кнопкой. Видно в вебке во всех программах.
+- Удаление плагина OBS: `Uninstall OBS plugin.bat`.
 
 ### What's new
-- English and Ukrainian translations: PC program (⚙ → "Language"), OBS plugin (follows OBS language), Android app, Telegram page and bot (follow the phone language).
-- The QR code on the PC opens the [@phonecamweb_bot](https://t.me/phonecamweb_bot) bot directly.
-- Instructions in three languages inside the archive.
+- Pictures and GIFs on top of the video, like in OBS: the "+ Picture / GIF" button on the preview, or drop a file. Drag to move, resize with the corners or the mouse wheel, rotate with the circle on top. Opacity, layers, hide/delete - right click. Visible in the webcam in every app.
+- OBS plugin uninstaller: `Uninstall OBS plugin.bat`.
 
 ### Що нового
-- Переклад англійською та українською: програма для ПК (⚙ → «Мова»), плагін OBS (за мовою OBS), застосунок для Android, сторінка в Телеграмі й бот (за мовою телефона).
-- QR-код на ПК одразу відкриває бота [@phonecamweb_bot](https://t.me/phonecamweb_bot).
-- Інструкція трьома мовами в архіві.
+- Картинки та GIF поверх відео, як в OBS: кнопка «+ Картинка / GIF» на превʼю або перетягни файл. Рухай мишкою, розмір - за кутики або колесом, поворот - за кружок зверху. Прозорість, шари, сховати/видалити - правою кнопкою. Видно у вебці в усіх програмах.
+- Видалення плагіна OBS: `Uninstall OBS plugin.bat`.
 
 | | |
 |---|---|

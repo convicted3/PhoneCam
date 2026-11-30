@@ -33,6 +33,7 @@
 - **Smart Brightness** - rescues the picture in the dark: temporal and color noise reduction, local brightness correction.
 - Picture settings on the PC: brightness, contrast, saturation, gamma, sharpness, temperature, exposure.
 - Low latency: hardware H.264 on the phone, Media Foundation decoder on the PC, queue flushing when falling behind.
+- **Pictures and GIFs on top of the video** (like in OBS): add them with "+ Picture / GIF" or drop a file on the preview, drag to move, corners to resize, rotate; opacity and layer order in the right-click menu. Visible in the webcam in every app.
 - Phone battery level in the program window and the tray menu, notifications at 15% and 5%.
 - Dark and light theme, runs from the tray.
 - English, Russian and Ukrainian interface (PC - in settings ⚙, phone and bot - phone language, OBS - OBS language).

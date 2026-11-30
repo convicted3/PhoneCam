@@ -37,8 +37,8 @@ done
 
 echo "[2/4] PhoneCam.exe"
 $Z c++ -target x86_64-windows-gnu -std=c++17 -O2 -municode -Wl,--subsystem,windows -s -o "$OUT/PhoneCam.exe" \
-    $WEB_INC app/main.cpp core/phonecam_client.cpp core/h264_decoder.cpp core/night_filter.cpp $WEB_SRC app/app.rc "$(mkrc PhoneCam.exe "PhoneCam - phone as a webcam" 1)" \
-    $WEB_LIBS $LIBS -lcomctl32 -lshell32 -lgdi32 -luser32 -ladvapi32
+    $WEB_INC app/main.cpp core/phonecam_client.cpp core/h264_decoder.cpp core/night_filter.cpp core/overlay.cpp $WEB_SRC app/app.rc "$(mkrc PhoneCam.exe "PhoneCam - phone as a webcam" 1)" \
+    $WEB_LIBS $LIBS -lcomctl32 -lcomdlg32 -lwindowscodecs -lpropsys -lshell32 -lgdi32 -luser32 -ladvapi32
 
 echo "[3/4] OBS plugin"
 if [ ! -f third_party/libobs.a ]; then
