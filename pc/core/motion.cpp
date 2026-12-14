@@ -204,65 +204,84 @@ void Stabilizer::Process(uint8_t* nv12, int w, int h, double dt) {
                 q.ok = true;
             }
         });
-        // similarity fit in full-resolution, centred coordinates: x' = a x - b y + tx, y' = b x + a y + ty
+        // Camera motion = shift + rotation (no zoom: the phone does not zoom by itself, and a person walking
+        // towards the camera must not make the picture zoom). RANSAC picks the motion most of the picture agrees
+        // with; points near the edges (usually background) count more than the middle (usually the person).
         const double cx = (w - 1) / 2.0, cy = (h - 1) / 2.0, K = k_;
-        std::vector<int> use;
-        for (int i = 0; i < (int)pts.size(); i++) if (pts[i].ok) use.push_back(i);
-        double a = 1, b = 0, tx = 0, ty = 0;
-        bool fit = false;
-        for (int it = 0; it < 4 && use.size() >= 8; it++) {
-            double A[4][5] = {};
-            for (int i : use) {
-                double x = (pts[i].x + 0.5) * K - 0.5 - cx, y = (pts[i].y + 0.5) * K - 0.5 - cy;
-                double X = x + pts[i].dx * K, Y = y + pts[i].dy * K;
-                double r1v[4] = {x, -y, 1, 0}, r2v[4] = {y, x, 0, 1};
-                for (int p = 0; p < 4; p++) {
-                    for (int q = 0; q < 4; q++) A[p][q] += r1v[p] * r1v[q] + r2v[p] * r2v[q];
-                    A[p][4] += r1v[p] * X + r2v[p] * Y;
-                }
-            }
-            // Gaussian elimination
-            bool sing = false;
-            for (int c = 0; c < 4 && !sing; c++) {
-                int piv = c;
-                for (int r = c + 1; r < 4; r++) if (std::fabs(A[r][c]) > std::fabs(A[piv][c])) piv = r;
-                if (std::fabs(A[piv][c]) < 1e-9) { sing = true; break; }
-                for (int q = 0; q < 5; q++) std::swap(A[c][q], A[piv][q]);
-                for (int r = 0; r < 4; r++) {
-                    if (r == c) continue;
-                    double f = A[r][c] / A[c][c];
-                    for (int q = c; q < 5; q++) A[r][q] -= f * A[c][q];
-                }
-            }
-            if (sing) break;
-            a = A[0][4] / A[0][0];
-            b = A[1][4] / A[1][1];
-            tx = A[2][4] / A[2][2];
-            ty = A[3][4] / A[3][3];
-            fit = true;
-            // drop outliers (things moving on their own: people, hands)
-            std::vector<double> res;
-            for (int i : use) {
-                double x = (pts[i].x + 0.5) * K - 0.5 - cx, y = (pts[i].y + 0.5) * K - 0.5 - cy;
-                double ex = a * x - b * y + tx - (x + pts[i].dx * K), ey = b * x + a * y + ty - (y + pts[i].dy * K);
-                res.push_back(std::hypot(ex, ey));
-            }
-            std::vector<double> sorted = res;
-            std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
-            double lim = std::max(1.0 * K, 2.5 * sorted[sorted.size() / 2]);
-            std::vector<int> keep;
-            for (size_t n = 0; n < use.size(); n++) if (res[n] <= lim) keep.push_back(use[n]);
-            if (keep.size() == use.size() && it > 0) break;
-            use.swap(keep);
+        struct M { double x, y, X, Y, wt; };
+        std::vector<M> v;
+        for (auto& q : pts) {
+            if (!q.ok) continue;
+            double x = (q.x + 0.5) * K - 0.5 - cx, y = (q.y + 0.5) * K - 0.5 - cy;
+            double e = std::max(std::fabs(x) / (w / 2.0), std::fabs(y) / (h / 2.0));
+            v.push_back({x, y, x + q.dx * K, y + q.dy * K, 0.35 + 1.65 * e * e});
         }
-        // only trust it when enough of the picture agrees
-        if (fit && use.size() >= 8 && use.size() * 3 >= pts.size() / 4) {
-            m[0] = tx;
-            m[1] = ty;
-            m[2] = std::atan2(b, a);
-            m[3] = std::log(std::max(1e-3, std::hypot(a, b)));
-            if (std::fabs(m[2]) > 0.2 || std::fabs(m[3]) > 0.2) m[0] = m[1] = m[2] = m[3] = 0;  // nonsense
-            meas_inliers = (int)use.size();
+        const double thr = std::max(1.5, 0.75 * K);  // inlier distance, full-resolution pixels
+        auto fit_rigid = [&](const std::vector<int>& idx, double& ang, double& tx, double& ty) {
+            double sw = 0, mx = 0, my = 0, mX = 0, mY = 0;
+            for (int i : idx) { sw += v[i].wt; mx += v[i].wt * v[i].x; my += v[i].wt * v[i].y; mX += v[i].wt * v[i].X; mY += v[i].wt * v[i].Y; }
+            mx /= sw; my /= sw; mX /= sw; mY /= sw;
+            double sc = 0, ss = 0;
+            for (int i : idx) {
+                double ax = v[i].x - mx, ay = v[i].y - my, bx = v[i].X - mX, by = v[i].Y - mY;
+                sc += v[i].wt * (ax * bx + ay * by);
+                ss += v[i].wt * (ax * by - ay * bx);
+            }
+            ang = std::atan2(ss, sc);
+            double c = std::cos(ang), s = std::sin(ang);
+            tx = mX - (c * mx - s * my);
+            ty = mY - (s * mx + c * my);
+        };
+        auto support = [&](double ang, double tx, double ty, std::vector<int>* in) {
+            double c = std::cos(ang), s = std::sin(ang), score = 0;
+            for (int i = 0; i < (int)v.size(); i++) {
+                double ex = c * v[i].x - s * v[i].y + tx - v[i].X, ey = s * v[i].x + c * v[i].y + ty - v[i].Y;
+                if (ex * ex + ey * ey <= thr * thr) { score += v[i].wt; if (in) in->push_back(i); }
+            }
+            return score;
+        };
+        double total = 0;
+        for (auto& q : v) total += q.wt;
+        if (v.size() >= 10) {
+            uint32_t rng = 12345u + (uint32_t)v.size() * 7919u;
+            auto rnd = [&](int n) { rng = rng * 1664525u + 1013904223u; return (int)((rng >> 8) % (uint32_t)n); };
+            double best = -1, ba = 0, btx = 0, bty = 0;
+            // the "no rotation" hypothesis of every point, plus random pairs for rotation
+            for (int it = 0; it < 160; it++) {
+                double ang, tx, ty;
+                if (it < 40) {
+                    int i = rnd((int)v.size());
+                    ang = 0; tx = v[i].X - v[i].x; ty = v[i].Y - v[i].y;
+                } else {
+                    int i = rnd((int)v.size()), j = rnd((int)v.size());
+                    if (i == j) continue;
+                    double ax = v[j].x - v[i].x, ay = v[j].y - v[i].y, bx = v[j].X - v[i].X, by = v[j].Y - v[i].Y;
+                    double la = std::hypot(ax, ay), lb = std::hypot(bx, by);
+                    if (la < 0.2 * w || std::fabs(lb / la - 1) > 0.03) continue;
+                    ang = std::atan2(ax * by - ay * bx, ax * bx + ay * by);
+                    double c = std::cos(ang), s = std::sin(ang);
+                    tx = v[i].X - (c * v[i].x - s * v[i].y);
+                    ty = v[i].Y - (s * v[i].x + c * v[i].y);
+                }
+                double sc = support(ang, tx, ty, nullptr);
+                if (sc > best) { best = sc; ba = ang; btx = tx; bty = ty; }
+            }
+            std::vector<int> in;
+            support(ba, btx, bty, &in);
+            // only trust it when a clear part of the picture agrees
+            if (in.size() >= 8 && best >= 0.3 * total) {
+                double ang, tx, ty;
+                fit_rigid(in, ang, tx, ty);
+                in.clear();
+                support(ang, tx, ty, &in);
+                if (in.size() >= 8) fit_rigid(in, ang, tx, ty);
+                if (std::fabs(ang) < 0.1) {
+                    m[0] = tx;
+                    m[1] = ty;
+                    m[2] = ang;
+                    meas_inliers = (int)in.size();
+                }
+            }
         }
     }
     meas_tx = m[0];
@@ -358,7 +377,7 @@ void Stabilizer::Process(uint8_t* nv12, int w, int h, double dt) {
 FrameInterpolator::FrameInterpolator() : pool_(new WorkPool) {}
 FrameInterpolator::~FrameInterpolator() = default;
 
-void FrameInterpolator::Push(const uint8_t* nv12, int w, int h, double t) {
+void FrameInterpolator::Push(const uint8_t* nv12, int w, int h, double t, const double*, int) {
     if (w != w_ || h != h_) {
         w_ = w;
         h_ = h;

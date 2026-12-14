@@ -45,29 +45,42 @@ private:
 
 // Frame generation: makes in-between pictures from two neighbouring frames by following the motion of each
 // part of the picture (not a simple cross-fade), so 30 FPS video can be shown at 60 FPS.
-class FrameInterpolator {
+// Common interface of the frame generators (CPU version below, NVIDIA GPU version in gpu_fruc.h).
+class FrameGen {
 public:
-    FrameInterpolator();
-    ~FrameInterpolator();
-    // Adds the next source frame with its time (seconds). Motion between the last two frames is measured here.
-    void Push(const uint8_t* nv12, int w, int h, double t);
+    virtual ~FrameGen() = default;
+    // Adds the next source frame with its time (seconds). `want` = times inside (previous frame, this frame) that
+    // will be asked for by Render (a generator that can only make pictures at fixed times makes those).
+    virtual void Push(const uint8_t* nv12, int w, int h, double t, const double* want, int n_want) = 0;
+    // Picture at time t (clamped to [T0, T1]) into out (w*h*3/2).
+    virtual void Render(double t, uint8_t* out) = 0;
+    virtual void Reset() = 0;
     bool Ready() const { return count_ >= 2; }
     bool HasFrame() const { return count_ >= 1; }
     double T0() const { return t0_; }
     double T1() const { return t1_; }
     int Width() const { return w_; }
     int Height() const { return h_; }
-    // Picture at time t (clamped to [T0, T1]) into out (w*h*3/2).
-    void Render(double t, uint8_t* out);
+
+protected:
+    int w_ = 0, h_ = 0, count_ = 0;
+    double t0_ = 0, t1_ = 0;
+};
+
+class FrameInterpolator : public FrameGen {
+public:
+    FrameInterpolator();
+    ~FrameInterpolator() override;
+    void Push(const uint8_t* nv12, int w, int h, double t, const double* = nullptr, int = 0) override;
+    void Render(double t, uint8_t* out) override;
     // Same, by the fraction between the two frames (0 = older frame, 1 = newer).
     void RenderAlpha(double a, uint8_t* out);
-    void Reset() { count_ = 0; }
+    void Reset() override { count_ = 0; }
 
 private:
     void Estimate();
     std::unique_ptr<WorkPool> pool_;
-    int w_ = 0, h_ = 0, k_ = 1, count_ = 0;
-    double t0_ = 0, t1_ = 0;
+    int k_ = 1;
     std::vector<uint8_t> a_, b_;   // older and newer frame
     Plane a1_, a2_, b1_, b2_;      // their pyramid levels
     // motion field on a grid of the level-1 picture: vector from A to B in full-resolution pixels, per cell

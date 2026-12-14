@@ -28,6 +28,7 @@
 #include "../core/i18n.h"
 #include "../core/overlay.h"
 #include "../core/motion.h"
+#include "../core/gpu_fruc.h"
 
 using namespace phonecam;
 
@@ -36,13 +37,12 @@ namespace {
 enum : int {
     IDC_WIFI = 100, IDC_USB, IDC_IP, IDC_FIND, IDC_CAMERA, IDC_RES, IDC_FPS, IDC_QUALITY,
     IDC_MIRROR, IDC_ROT, IDC_TORCH, IDC_ZOOM, IDC_CONNECT, IDC_VCAM, IDC_INSTALL, IDC_UNINSTALL,
-    IDC_STATUS, IDC_VCAMSTATE, IDC_AF, IDC_HS, IDC_THEME, IDC_WARN, IDC_ORIENT, IDC_GEAR, IDC_WARN2, IDC_VCAMHINT, IDC_TG, IDC_STAB, IDC_INTERP,
+    IDC_STATUS, IDC_VCAMSTATE, IDC_AF, IDC_HS, IDC_THEME, IDC_WARN, IDC_ORIENT, IDC_GEAR, IDC_WARN2, IDC_VCAMHINT, IDC_TG, IDC_STAB, IDC_INTERP, IDC_GENX,
     // settings window
     IDS_EV = 130, IDS_EV_VAL, IDS_WB, IDS_EDGE, IDS_NR, IDS_AELOCK, IDS_AWBLOCK,
     IDS_BRI, IDS_BRI_VAL, IDS_CON, IDS_CON_VAL, IDS_SAT, IDS_SAT_VAL, IDS_GAM, IDS_GAM_VAL, IDS_SHP, IDS_SHP_VAL,
     IDS_RESET, IDS_DONE, IDS_TMP, IDS_TMP_VAL, IDS_AUTOBRI, IDS_VCAM_STATE, IDS_VCAM_BTN, IDS_VCAM_PROG, IDS_LANG,
 };
-constexpr int kGenFps = 60;  // output rate with frame generation on
 constexpr UINT WM_APP_FRAME = WM_APP + 1;
 constexpr UINT WM_APP_STATUS = WM_APP + 2;
 constexpr UINT WM_APP_FOUND = WM_APP + 3;
@@ -94,7 +94,11 @@ struct App {
     ImageAdjust adj;
     bool auto_bri = false;
     std::atomic<bool> stab{false};     // stabilisation (PC side)
-    std::atomic<bool> interp{false};   // frame generation up to 60 FPS (PC side)
+    std::atomic<bool> interp{false};   // frame generation (PC side)
+    std::atomic<int> gen_mult{2};      // x2 / x3 / x4
+    std::mutex gen_mu;
+    std::wstring gen_info;             // what generates the frames (GPU / CPU), for the status line
+    int vcam_fps = 30;                 // virtual camera frame rate, chosen when connecting
     std::string wanted_side = "back";
     bool phone_found = false;   // the phone app answered a capability query
     // Telegram / browser mode
@@ -220,6 +224,7 @@ void LoadImageSettings() {
     g.auto_bri = IniInt(L"autobri", 0) != 0;
     g.stab = IniInt(L"stab", 0) != 0;
     g.interp = IniInt(L"interp", 0) != 0;
+    g.gen_mult = std::min(4, std::max(2, IniInt(L"genx", 2)));
 }
 
 void SaveImageSettings() {
@@ -238,6 +243,7 @@ void SaveImageSettings() {
     IniSet(L"autobri", g.auto_bri ? L"1" : L"0");
     IniSet(L"stab", g.stab ? L"1" : L"0");
     IniSet(L"interp", g.interp ? L"1" : L"0");
+    IniSet(L"genx", std::to_wstring(g.gen_mult.load()));
 }
 
 // Camera control lines for the phone (sent on connect and whenever something changes).
@@ -259,6 +265,7 @@ void LoadSettings() {
     SetCheck(IDS_AUTOBRI, g.auto_bri);
     SetCheck(IDC_STAB, g.stab);
     SetCheck(IDC_INTERP, g.interp);
+    SendMessageW(g.h[IDC_GENX - 100], CB_SETCURSEL, g.gen_mult - 2, 0);
     wchar_t ip[64];
     GetPrivateProfileStringW(L"phonecam", L"ip", L"", ip, 64, g.ini.c_str());
     SetWindowTextW(g.h[IDC_IP - 100], ip);
@@ -444,6 +451,26 @@ struct FrameSlot {
     std::thread worker;
 } g_slot;
 
+// One more status line about stabilisation / frame generation while streaming.
+std::wstring GenStatus() {
+    std::wstring s;
+    if (g.interp) {
+        std::wstring info;
+        { std::lock_guard<std::mutex> lk(g.gen_mu); info = g.gen_info; }
+        s += std::wstring(L"\n") + TRW(L"Генерация кадров x") + std::to_wstring(g.gen_mult.load());
+        if (!info.empty()) s += L": " + info;
+    }
+    int want = g.interp ? std::min(240, g.base_fps * g.gen_mult) : g.base_fps;
+    if (g.vcam && want != g.vcam_fps)
+        s += std::wstring(L"\n") + TRW(L"Чтобы вебка выдавала новую частоту кадров, переподключись");
+    return s;
+}
+
+void SetGenInfo(const std::wstring& s) {
+    std::lock_guard<std::mutex> lk(g.gen_mu);
+    g.gen_info = s;
+}
+
 double NowSec() {
     static LARGE_INTEGER f = [] { LARGE_INTEGER v; QueryPerformanceFrequency(&v); return v; }();
     LARGE_INTEGER c;
@@ -460,8 +487,9 @@ void ConvertFrame(const Frame& f) {
     }
     if (g.vcam_enabled && g.connected) {
         int want_w = portrait ? g.base_h : g.base_w, want_h = portrait ? g.base_w : g.base_h;
-        int want_fps = g.interp ? kGenFps : g.base_fps;
-        if (g.vw != want_w || g.vh != want_h || g.vfps != want_fps) VcamOpen(want_w, want_h, want_fps);
+        // the frame rate is chosen when connecting and never changed while streaming: re-creating the camera with
+        // another rate makes Discord and others drop it
+        if (g.vw != want_w || g.vh != want_h) VcamOpen(want_w, want_h, g.vcam_fps);
         std::lock_guard<std::mutex> lk(g.vmu);
         if (g.vcam) {
             // uniform scale; if the aspect ratio differs (e.g. 4:3 camera) the edges are cropped, never stretched
@@ -512,24 +540,49 @@ void Recycle(SrcFrame&& f) {
     g_slot.spare.push_back(std::move(f));
 }
 
+// Creates the frame generator: the NVIDIA one when its library is there and works, otherwise the CPU one.
+std::unique_ptr<FrameGen> MakeGen(int w, int h, int mult) {
+    std::wstring info;
+    if (GpuFrameGen::LibraryPresent()) {
+        auto gpu = std::make_unique<GpuFrameGen>();
+        std::string err;
+        if (gpu->Init(w, h, mult, err)) {
+            SetGenInfo(TRW(L"видеокарта NVIDIA"));
+            return gpu;
+        }
+        info = std::wstring(TRW(L"процессор (видеокарта: ")) + W(err) + L")";
+    } else {
+        info = TRW(L"процессор");
+    }
+    SetGenInfo(info);
+    return std::make_unique<FrameInterpolator>();
+}
+
 void ConvertLoop() {
     Stabilizer stab;
-    FrameInterpolator gen;
+    std::unique_ptr<FrameGen> gen;
+    int gen_w = 0, gen_h = 0, gen_mult = 0;
     bool stab_on = false, gen_on = false;
     double last_t = -1;
     std::vector<uint8_t> out;
     // Frame generation: the picture for clock time T shows the source time T - delay. delay follows how late frames
     // arrive (network jitter) plus one frame interval, so the frame after that moment is always already here.
-    // Frames wait in `pending` until the picture time reaches them.
+    // Frames wait in `pending` until the picture time reaches them. The clock runs at (source rate) x multiplier.
     std::vector<SrcFrame> pending;
     double lag_max = 0, delay = 0, interval = 1.0 / 30, next_tick = 0;
     bool timing_ok = false;
+    auto drop_pending = [&] {
+        for (auto& p : pending) Recycle(std::move(p));
+        pending.clear();
+        timing_ok = false;
+    };
     for (;;) {
         SrcFrame src;
         bool have = false;
+        const bool ticking = gen_on && ((gen && gen->HasFrame()) || !pending.empty());
         {
             std::unique_lock<std::mutex> lk(g_slot.mu);
-            if (gen_on && (gen.HasFrame() || !pending.empty())) {
+            if (ticking) {
                 double wait = next_tick - NowSec();
                 if (wait > 0 && g_slot.q.empty() && !g_slot.quit)
                     g_slot.cv.wait_for(lk, std::chrono::microseconds((int64_t)(wait * 1e6) + 1));
@@ -551,12 +604,11 @@ void ConvertLoop() {
         }
         // settings switched on the fly
         if (g.stab != stab_on) { stab_on = g.stab; stab.Reset(); }
-        if (g.interp != gen_on) {
+        if (g.interp != gen_on || (gen_on && g.gen_mult != gen_mult)) {
             gen_on = g.interp;
-            gen.Reset();
-            for (auto& p : pending) Recycle(std::move(p));
-            pending.clear();
-            timing_ok = false;
+            gen.reset();  // made again for the next frame
+            drop_pending();
+            if (!gen_on) SetGenInfo(L"");
         }
 
         if (have) {
@@ -569,11 +621,15 @@ void ConvertLoop() {
                 Output(src.nv12, w, h);
                 Recycle(std::move(src));
             } else {
-                if (jump || (gen.HasFrame() && (w != gen.Width() || h != gen.Height()))) {
-                    gen.Reset();
-                    for (auto& p : pending) Recycle(std::move(p));
-                    pending.clear();
-                    timing_ok = false;
+                if (!gen || w != gen_w || h != gen_h) {
+                    gen_mult = g.gen_mult;
+                    gen = MakeGen(w, h, gen_mult);
+                    gen_w = w;
+                    gen_h = h;
+                    drop_pending();
+                } else if (jump) {
+                    gen->Reset();
+                    drop_pending();
                 }
                 if (!jump) interval += (std::min(dt, 0.2) - interval) * 0.1;
                 double lag = src.arrive - src.t;  // includes the clock difference, only its changes matter
@@ -593,23 +649,32 @@ void ConvertLoop() {
                 while (pending.size() > 6) { Recycle(std::move(pending.front())); pending.erase(pending.begin()); }
             }
         }
-        // frame generation: one picture per tick of the 60 FPS clock
-        if (gen_on && (gen.HasFrame() || !pending.empty())) {
+        // frame generation: one picture per tick
+        if (gen_on && gen && (gen->HasFrame() || !pending.empty())) {
+            const double rate = std::min(240.0, std::max(10.0, gen_mult / interval));
             double now = NowSec();
             if (now + 0.0005 >= next_tick) {
                 if (now - next_tick > 0.05) next_tick = now;  // fell behind (slow PC / pause): don't try to catch up
-                next_tick += 1.0 / kGenFps;
+                next_tick += 1.0 / rate;
                 const double t = now - delay;
                 // move on to the next pair of frames once the picture time has passed the newer one
-                while (!pending.empty() && (!gen.HasFrame() || t >= gen.T1())) {
+                while (!pending.empty() && (!gen->HasFrame() || t >= gen->T1())) {
                     SrcFrame& f = pending.front();
-                    gen.Push(f.nv12.data(), f.w, f.h, f.t);
+                    // the moments the next ticks will ask for between the current newest frame and this one
+                    double want[8];
+                    int n = 0;
+                    for (int j = 0; j < 64 && n < gen_mult && n < 8; j++) {
+                        double s = t + j / rate;
+                        if (s >= f.t) break;
+                        if (s > gen->T1()) want[n++] = s;
+                    }
+                    gen->Push(f.nv12.data(), f.w, f.h, f.t, want, n);
                     Recycle(std::move(f));
                     pending.erase(pending.begin());
                 }
-                out.resize((size_t)gen.Width() * gen.Height() * 3 / 2);
-                gen.Render(t, out.data());
-                Output(out, gen.Width(), gen.Height());
+                out.resize((size_t)gen->Width() * gen->Height() * 3 / 2);
+                gen->Render(t, out.data());
+                Output(out, gen->Width(), gen->Height());
             }
         }
     }
@@ -873,7 +938,8 @@ void Connect() {
     g.client.SetAdjust(g.adj);
     g.client.SetExposureEv(g.ev10 / 10.0f);
     g.client.SetAutoBrightness(g.auto_bri);
-    if (g.vcam_enabled) VcamOpen(r.w, r.h, g.interp ? kGenFps : c.fps);
+    g.vcam_fps = g.interp ? std::min(240, c.fps * g.gen_mult) : c.fps;
+    if (g.vcam_enabled) VcamOpen(r.w, r.h, g.vcam_fps);
     g.client.SetControlCallback([](const std::string& name, float v) {
         WPARAM k = name == "torch" ? 1 : name == "zoom" ? 2 : name == "battery" ? 3 : name == "charging" ? 4 : 0;
         if (k) PostMessageW(g.wnd, WM_APP_CTRL, k, (LPARAM)(int)lround(v * 10));
@@ -929,7 +995,7 @@ void ApplyControlThemes() {
     using Fn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
     static Fn set = (Fn)GetProcAddress(LoadLibraryW(L"uxtheme.dll"), "SetWindowTheme");
     if (!set) return;
-    for (int id : {IDC_CAMERA, IDC_RES, IDC_FPS, IDC_QUALITY, IDS_WB, IDS_EDGE, IDS_NR}) {
+    for (int id : {IDC_CAMERA, IDC_RES, IDC_FPS, IDC_QUALITY, IDC_GENX, IDS_WB, IDS_EDGE, IDS_NR}) {
         HWND c = g.h[id - 100];
         if (!c || !IsWindow(c)) continue;
         set(c, g.dark ? L"DarkMode_CFD" : L"CFD", nullptr);
@@ -1012,11 +1078,17 @@ const wchar_t* StabTip() { return TRW(L"Стабилизация\n\n"
     L"Убирает дрожание рук: программа следит, как сдвигается картинка от кадра к кадру, и сдвигает её обратно. "
     L"Плавные повороты камеры остаются.\n\n"
     L"Картинка немного приближается (на 10%), чтобы по краям не было пустых полос."); }
+const wchar_t* GenxTip() { return TRW(L"Во сколько раз больше кадров делать.\n\n"
+    L"2x: 30 к/с станут 60. 3x и 4x нужны, если телефон шлёт мало кадров (15-20 к/с) или для OBS с высокой частотой: "
+    L"Discord и Zoom обычно берут не больше 30-60 к/с.\n\n"
+    L"Частота вебки выбирается при подключении: после смены переподключись."); }
 const wchar_t* InterpTip() { return TRW(L"Генерация кадров\n\n"
-    L"Достраивает промежуточные кадры между настоящими, следя за движением каждой части картинки. "
-    L"Вебка выдаёт 60 к/с, движение плавнее, даже если телефон шлёт 30 к/с или кадры приходят неровно.\n\n"
-    L"Добавляет задержку примерно на один кадр и нагружает процессор. "
-    L"При очень быстром движении по краям движущихся предметов бывают искажения."); }
+    L"Достраивает промежуточные кадры между настоящими по движению в картинке: движение плавнее, "
+    L"даже если кадры приходят неровно. Сколько кадров делать - в списке справа (2x, 3x, 4x).\n\n"
+    L"На видеокартах NVIDIA RTX работает через NVIDIA Optical Flow, если рядом с PhoneCam.exe лежат "
+    L"NvOFFRUC.dll и cudart64_110.dll из NVIDIA Optical Flow SDK. Иначе считает процессор.\n\n"
+    L"Добавляет задержку примерно на один кадр. При очень быстром движении по краям движущихся предметов "
+    L"бывают искажения."); }
 
 void AddTip(HWND owner, HWND target, const wchar_t* tip) {
     HWND tt = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
@@ -1101,11 +1173,14 @@ void BuildUi() {
     CheckBox(IDC_MIRROR, TRW(L"Отразить зеркально"), L, y, 150);
     CheckBox(IDC_ROT, TRW(L"Повернуть 180°"), L + 150, y, 130);
     y += 28;
-    CheckBox(IDC_STAB, TRW(L"Стабилизация"), L, y, 150);
-    CheckBox(IDC_INTERP, TRW(L"Генерация кадров"), L + 150, y, 130);
+    CheckBox(IDC_STAB, TRW(L"Стабилизация"), L, y + 3, 112);
+    CheckBox(IDC_INTERP, TRW(L"Генерация кадров"), L + 112, y + 3, 116);
+    HWND gx = Combo(IDC_GENX, L + 230, y, 50);
+    for (const wchar_t* t : {L"2x", L"3x", L"4x"}) SendMessageW(gx, CB_ADDSTRING, 0, (LPARAM)t);
     AddTip(g.wnd, g.h[IDC_STAB - 100], StabTip());
     AddTip(g.wnd, g.h[IDC_INTERP - 100], InterpTip());
-    y += 28;
+    AddTip(g.wnd, gx, GenxTip());
+    y += 34;
     const wchar_t* sb = TRW(L"Умная яркость PhoneCam");
     int sbw = (int)(TextWidth(g.font, sb) / g.dpi) + 28;
     CheckBox(IDS_AUTOBRI, sb, L, y, sbw);
@@ -3123,7 +3198,7 @@ LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_GETMINMAXINFO: {
         auto* mm = (MINMAXINFO*)lp;
-        mm->ptMinTrackSize = {S(880), S(832)};
+        mm->ptMinTrackSize = {S(880), S(838)};
         return 0;
     }
     case WM_ERASEBKGND: {
@@ -3259,6 +3334,7 @@ LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             bool changed = g.state != p->first;
             g.state = p->first;
             g.status = p->second;
+            if (p->first == State::Streaming) g.status += GenStatus();
             if (changed && p->first != State::Streaming) SetBattery(-1, false);
             if (changed) TrayUpdate(false);
             SetWindowTextW(g.h[IDC_STATUS - 100], g.status.c_str());
@@ -3387,6 +3463,12 @@ LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             break;
         case IDC_FPS:
             if (HIWORD(wp) == CBN_SELCHANGE) { g.wanted_fps = SelectedFps(); SaveSettings(); }
+            break;
+        case IDC_GENX:
+            if (HIWORD(wp) == CBN_SELCHANGE) {
+                g.gen_mult = 2 + (int)SendMessageW(g.h[IDC_GENX - 100], CB_GETCURSEL, 0, 0);
+                SaveImageSettings();
+            }
             break;
         case IDC_CAMERA: case IDC_RES:
             if (HIWORD(wp) == CBN_SELCHANGE) {
@@ -3558,7 +3640,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     sc.lpszClassName = L"PhoneCamSettings";
     RegisterClassExW(&sc);
 
-    RECT r{0, 0, S(1060), S(822)};
+    RECT r{0, 0, S(1060), S(828)};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     HWND w = CreateWindowExW(0, wc.lpszClassName, TRW(L"PhoneCam - телефон как вебкамера"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr,
