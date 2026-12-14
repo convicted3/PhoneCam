@@ -3,6 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace phonecam {
@@ -52,9 +53,11 @@ public:
     // Adds the next source frame with its time (seconds). `want` = times inside (previous frame, this frame) that
     // will be asked for by Render (a generator that can only make pictures at fixed times makes those).
     virtual void Push(const uint8_t* nv12, int w, int h, double t, const double* want, int n_want) = 0;
-    // Picture at time t (clamped to [T0, T1]) into out (w*h*3/2).
-    virtual void Render(double t, uint8_t* out) = 0;
+    // Picture at time t (clamped to [T0, T1]) into out (w*h*3/2). true = a generated picture, not a copy.
+    virtual bool Render(double t, uint8_t* out) = 0;
     virtual void Reset() = 0;
+    // The generator broke down (GPU error); the caller switches to another one. Empty = fine.
+    virtual std::string Error() const { return {}; }
     bool Ready() const { return count_ >= 2; }
     bool HasFrame() const { return count_ >= 1; }
     double T0() const { return t0_; }
@@ -72,9 +75,9 @@ public:
     FrameInterpolator();
     ~FrameInterpolator() override;
     void Push(const uint8_t* nv12, int w, int h, double t, const double* = nullptr, int = 0) override;
-    void Render(double t, uint8_t* out) override;
+    bool Render(double t, uint8_t* out) override;
     // Same, by the fraction between the two frames (0 = older frame, 1 = newer).
-    void RenderAlpha(double a, uint8_t* out);
+    bool RenderAlpha(double a, uint8_t* out);
     void Reset() override { count_ = 0; }
 
 private:

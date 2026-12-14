@@ -99,6 +99,10 @@ struct App {
     std::mutex gen_mu;
     std::wstring gen_info;             // what generates the frames (GPU / CPU), for the status line
     int vcam_fps = 30;                 // virtual camera frame rate, chosen when connecting
+    std::atomic<int> out_frames{0}, gen_frames{0};   // counters for the status line
+    std::atomic<int> stab_points{0};
+    std::atomic<float> stab_shift{0};
+    DWORD stat_t0 = 0;
     std::string wanted_side = "back";
     bool phone_found = false;   // the phone app answered a capability query
     // Telegram / browser mode
@@ -454,6 +458,23 @@ struct FrameSlot {
 // One more status line about stabilisation / frame generation while streaming.
 std::wstring GenStatus() {
     std::wstring s;
+    DWORD now = GetTickCount();
+    double sec = g.stat_t0 ? (now - g.stat_t0) / 1000.0 : 0;
+    g.stat_t0 = now;
+    int outs = g.out_frames.exchange(0), gens = g.gen_frames.exchange(0);
+    wchar_t b[200];
+    if (sec > 0.2) {
+        swprintf(b, 200, TRW(L"\nВебка получает %.0f к/с"), outs / sec);
+        s += b;
+        if (g.interp) {
+            swprintf(b, 200, TRW(L" (из них сгенерировано %.0f)"), gens / sec);
+            s += b;
+        }
+    }
+    if (g.stab) {
+        swprintf(b, 200, TRW(L"\nСтабилизация: точек %d, поправка %.0f пикс."), g.stab_points.load(), g.stab_shift.load());
+        s += b;
+    }
     if (g.interp) {
         std::wstring info;
         { std::lock_guard<std::mutex> lk(g.gen_mu); info = g.gen_info; }
@@ -523,6 +544,7 @@ void ConvertFrame(const Frame& f) {
 
 // Draws the overlays and hands the picture to the virtual camera and the preview.
 void Output(std::vector<uint8_t>& buf, int w, int h) {
+    g.out_frames++;
     if (g_ovl.AnyVisible())
         g_ovl.Compose(buf.data(), w, buf.data() + (size_t)w * h, w, w, h, (int64_t)GetTickCount64());
     Frame f;
@@ -614,9 +636,17 @@ void ConvertLoop() {
         if (have) {
             const int w = src.w, h = src.h;
             double dt = last_t >= 0 ? src.t - last_t : 0;
-            bool jump = dt <= 0 || dt > 1;  // new stream, reconnect, clock jump
+            bool jump = last_t < 0 || dt < -0.5 || dt > 1;  // new stream, reconnect, clock jump
+            if (!jump && dt <= 0.001) {  // same / out-of-order time stamp: assume the usual interval
+                src.t = last_t + interval;
+                dt = interval;
+            }
             last_t = src.t;
-            if (stab_on) stab.Process(src.nv12.data(), w, h, jump ? 1.0 / 30 : dt);
+            if (stab_on) {
+                stab.Process(src.nv12.data(), w, h, jump ? 1.0 / 30 : dt);
+                g.stab_points = stab.meas_inliers;
+                g.stab_shift = (float)std::hypot(stab.corr_tx, stab.corr_ty);
+            }
             if (!gen_on) {
                 Output(src.nv12, w, h);
                 Recycle(std::move(src));
@@ -669,11 +699,17 @@ void ConvertLoop() {
                         if (s > gen->T1()) want[n++] = s;
                     }
                     gen->Push(f.nv12.data(), f.w, f.h, f.t, want, n);
+                    std::string err = gen->Error();
+                    if (!err.empty()) {  // the GPU generator broke down: carry on with the CPU one
+                        SetGenInfo(std::wstring(TRW(L"процессор (видеокарта: ")) + W(err) + L")");
+                        gen = std::make_unique<FrameInterpolator>();
+                        gen->Push(f.nv12.data(), f.w, f.h, f.t, want, n);
+                    }
                     Recycle(std::move(f));
                     pending.erase(pending.begin());
                 }
                 out.resize((size_t)gen->Width() * gen->Height() * 3 / 2);
-                gen->Render(t, out.data());
+                if (gen->Render(t, out.data())) g.gen_frames++;
                 Output(out, gen->Width(), gen->Height());
             }
         }

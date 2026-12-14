@@ -174,7 +174,7 @@ void Stabilizer::Process(uint8_t* nv12, int w, int h, double dt) {
                 for (int v = -r1; v < r1; v++)
                     for (int u = -r1; u < r1; u++) { float d = pl1_.At(x + u, y + v) - mean; var += d * d; }
                 var /= 4 * r1 * r1;
-                if (var < 12) continue;
+                if (var < 5) continue;
                 // coarse: level 2, full search
                 int bx = x / 2, by = y / 2, best_u = 0, best_v = 0;
                 float best = 1e30f;
@@ -198,7 +198,7 @@ void Stabilizer::Process(uint8_t* nv12, int w, int h, double dt) {
                 float sx = 0, sy = 0;
                 if (iu > 0 && iu < 4) sx = Parabola(sad[iv][iu - 1], sad[iv][iu], sad[iv][iu + 1]);
                 if (iv > 0 && iv < 4) sy = Parabola(sad[iv - 1][iu], sad[iv][iu], sad[iv + 1][iu]);
-                if (best / (4 * r1 * r1) > 18) continue;  // nothing matched well
+                if (best / (4 * r1 * r1) > 28) continue;  // nothing matched well (blur, noise)
                 q.dx = fu + sx;
                 q.dy = fv + sy;
                 q.ok = true;
@@ -269,7 +269,7 @@ void Stabilizer::Process(uint8_t* nv12, int w, int h, double dt) {
             std::vector<int> in;
             support(ba, btx, bty, &in);
             // only trust it when a clear part of the picture agrees
-            if (in.size() >= 8 && best >= 0.3 * total) {
+            if (in.size() >= 6 && best >= 0.2 * total) {
                 double ang, tx, ty;
                 fit_rigid(in, ang, tx, ty);
                 in.clear();
@@ -531,16 +531,16 @@ void FrameInterpolator::Estimate() {
     MedianField(bad_, gw_, gh_);
 }
 
-void FrameInterpolator::Render(double t, uint8_t* out) {
+bool FrameInterpolator::Render(double t, uint8_t* out) {
     double a = t1_ > t0_ ? (t - t0_) / (t1_ - t0_) : 1.0;
-    RenderAlpha(a, out);
+    return RenderAlpha(a, out);
 }
 
-void FrameInterpolator::RenderAlpha(double alpha, uint8_t* out) {
+bool FrameInterpolator::RenderAlpha(double alpha, uint8_t* out) {
     const int w = w_, h = h_;
     const size_t sz = (size_t)w * h * 3 / 2;
-    if (count_ < 2 || alpha >= 0.995) { memcpy(out, b_.data(), sz); return; }
-    if (alpha <= 0.005) { memcpy(out, a_.data(), sz); return; }
+    if (count_ < 2 || alpha >= 0.995) { memcpy(out, b_.data(), sz); return false; }
+    if (alpha <= 0.005) { memcpy(out, a_.data(), sz); return false; }
     const float al = (float)alpha;
     const float K = (float)k_, C = (float)cell_;
     const uint8_t* AY = a_.data();
@@ -645,6 +645,7 @@ void FrameInterpolator::RenderAlpha(double alpha, uint8_t* out) {
             }
         }
     });
+    return true;
 }
 
 }  // namespace phonecam

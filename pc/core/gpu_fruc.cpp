@@ -225,6 +225,7 @@ bool GpuFrameGen::Init(int w, int h, int instances, std::string& err) {
     mid_.assign(d.inst.size(), std::vector<uint8_t>(d.bytes));
     mid_t_.clear();
     ok_ = true;
+    err_.clear();
     return true;
 }
 
@@ -235,7 +236,7 @@ void GpuFrameGen::Reset() {
     if (ok_) {
         std::string err;
         int n = (int)d_->inst.size();
-        if (!Init(w_, h_, n, err)) ok_ = false;
+        if (!Init(w_, h_, n, err)) { ok_ = false; err_ = err; }
     }
 }
 
@@ -247,7 +248,7 @@ void GpuFrameGen::Push(const uint8_t* nv12, int w, int h, double t, const double
     b_.assign(nv12, nv12 + d.bytes);
     const int slot = d.cur;
     d.cur ^= 1;
-    if (d.cuMemcpyHtoD(d.inst[0].render[slot], nv12, d.bytes) != 0) { ok_ = false; return; }
+    if (d.cuMemcpyHtoD(d.inst[0].render[slot], nv12, d.bytes) != 0) { ok_ = false; err_ = "upload to the GPU failed"; return; }
     for (size_t i = 1; i < d.inst.size(); i++) d.cuMemcpyDtoD(d.inst[i].render[slot], d.inst[0].render[slot], d.bytes);
     mid_t_.clear();
     const bool pair = count_ >= 1;
@@ -266,7 +267,7 @@ void GpuFrameGen::Push(const uint8_t* nv12, int w, int h, double t, const double
         op.out.pitch = 0;
         op.out.repeated = &repeated;
         int s = d.Process(in.h, &ip, &op);
-        if (s != 0) { ok_ = false; return; }
+        if (s != 0) { ok_ = false; err_ = std::string("NvOFFRUCProcess: ") + FrucError(s); return; }
         if (use && !repeated) {
             d.cuMemcpyDtoH(mid_[mid_t_.size()].data(), in.interp, d.bytes);
             mid_t_.push_back(want[i]);
@@ -277,18 +278,20 @@ void GpuFrameGen::Push(const uint8_t* nv12, int w, int h, double t, const double
     count_ = std::min(count_ + 1, 2);
 }
 
-void GpuFrameGen::Render(double t, uint8_t* out) {
+bool GpuFrameGen::Render(double t, uint8_t* out) {
     const size_t sz = (size_t)w_ * h_ * 3 / 2;
-    if (count_ < 2) { memcpy(out, b_.data(), sz); return; }
+    if (count_ < 2) { memcpy(out, b_.data(), sz); return false; }
     // the nearest picture in time: the older frame, a generated one, or the newer frame
     const uint8_t* best = a_.data();
     double bd = std::fabs(t - t0_);
+    bool gen = false;
     for (size_t i = 0; i < mid_t_.size(); i++) {
         double dd = std::fabs(t - mid_t_[i]);
-        if (dd < bd) { bd = dd; best = mid_[i].data(); }
+        if (dd < bd) { bd = dd; best = mid_[i].data(); gen = true; }
     }
-    if (std::fabs(t - t1_) < bd) best = b_.data();
+    if (std::fabs(t - t1_) < bd) { best = b_.data(); gen = false; }
     memcpy(out, best, sz);
+    return gen;
 }
 
 }  // namespace phonecam

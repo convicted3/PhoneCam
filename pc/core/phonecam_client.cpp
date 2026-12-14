@@ -451,7 +451,7 @@ bool Client::Session(std::string& err) {
     auto on_decoded = [&](const Frame& f0) {
         decoded++;
         Frame f = f0;
-        f.pts_us = cur_pts;
+        if (!f.pts_us) f.pts_us = cur_pts;
         Deliver(f);
         if (have_offset) {
             int64_t lat = now_us() - (cur_pts - clock_offset);
@@ -698,7 +698,7 @@ bool Client::SessionWeb(std::string& err) {
         w = f0.width;
         h = f0.height;
         Frame f = f0;
-        f.pts_us = web_pts;
+        if (!f.pts_us) f.pts_us = web_pts;
         Deliver(f);
     };
     while (running_) {

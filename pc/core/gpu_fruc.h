@@ -17,8 +17,9 @@ public:
     bool Init(int w, int h, int instances, std::string& err);
     bool Ok() const { return ok_; }
     void Push(const uint8_t* nv12, int w, int h, double t, const double* want, int n_want) override;
-    void Render(double t, uint8_t* out) override;
+    bool Render(double t, uint8_t* out) override;
     void Reset() override;
+    std::string Error() const override { return ok_ ? std::string() : err_; }
     // Whether the libraries can be found at all (cheap check, no GPU work).
     static bool LibraryPresent();
 
@@ -27,6 +28,7 @@ private:
     struct Impl;
     Impl* d_;
     bool ok_ = false;
+    std::string err_ = "not started";
     std::vector<uint8_t> a_, b_;                   // older and newer source frame
     std::vector<std::vector<uint8_t>> mid_;        // generated pictures between them
     std::vector<double> mid_t_;

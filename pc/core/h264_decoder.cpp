@@ -202,6 +202,8 @@ bool H264Decoder::Drain(const std::function<void(const Frame&)>& on_frame, std::
                         if (rows >= d_->disp_h * 3 / 2) alloc_h = rows * 2 / 3;
                     }
                     Frame f;
+                    LONGLONG st = 0;
+                    if (SUCCEEDED(got->GetSampleTime(&st))) f.pts_us = st / 10;  // the input time of this picture
                     f.width = (int)(d_->disp_w & ~1u);
                     f.height = (int)(d_->disp_h & ~1u);
                     f.y = p;
