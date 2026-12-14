@@ -19,6 +19,7 @@ struct Frame {
     const uint8_t* y = nullptr;   // NV12 luma
     const uint8_t* uv = nullptr;  // NV12 interleaved chroma
     int y_stride = 0, uv_stride = 0;
+    int64_t pts_us = 0;           // capture time on the phone's clock (us), 0 = unknown
 };
 
 enum class State { Idle, Connecting, Streaming, Error };

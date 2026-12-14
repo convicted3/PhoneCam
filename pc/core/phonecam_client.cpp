@@ -448,8 +448,10 @@ bool Client::Session(std::string& err) {
     // the clock sync), or by a real backlog of unread data in the socket. Not by an absolute number.
     int64_t floor_cur = INT64_MAX, floor_prev = INT64_MAX, floor_t0 = 0, last_growth_lat = 0;
     const int64_t backlog_limit = std::max<int64_t>(400 * 1024, (int64_t)cfg_.kbps * 1000 / 8 * 3 / 5);  // ~0.6 s
-    auto on_decoded = [&](const Frame& f) {
+    auto on_decoded = [&](const Frame& f0) {
         decoded++;
+        Frame f = f0;
+        f.pts_us = cur_pts;
         Deliver(f);
         if (have_offset) {
             int64_t lat = now_us() - (cur_pts - clock_offset);
@@ -690,10 +692,13 @@ bool Client::SessionWeb(std::string& err) {
     int decoded = 0, errors = 0, consecutive_errors = 0, w = 0, h = 0;
     uint64_t bytes = 0;
     bool streaming = false;
-    auto on_decoded = [&](const Frame& f) {
+    int64_t web_pts = 0;
+    auto on_decoded = [&](const Frame& f0) {
         decoded++;
-        w = f.width;
-        h = f.height;
+        w = f0.width;
+        h = f0.height;
+        Frame f = f0;
+        f.pts_us = web_pts;
         Deliver(f);
     };
     while (running_) {
@@ -713,6 +718,7 @@ bool Client::SessionWeb(std::string& err) {
             last_frame = now;
             bytes += f.annexb.size();
             std::string derr;
+            web_pts = f.pts_us;
             if (dec.Decode(f.annexb.data(), f.annexb.size(), f.pts_us, on_decoded, derr)) {
                 consecutive_errors = 0;
             } else {
@@ -897,6 +903,7 @@ void Client::Deliver(const Frame& src) {
     f.height = oh;
     f.y = Y;
     f.uv = UV;
+    f.pts_us = src.pts_us;
     f.y_stride = ow;
     f.uv_stride = ow;
     Emit(f);
@@ -1100,6 +1107,7 @@ void Client::Emit(const Frame& in) {
     f.height = h;
     f.y = Y;
     f.uv = UV;
+    f.pts_us = in.pts_us;
     f.y_stride = w;
     f.uv_stride = w;
     on_frame_(f);

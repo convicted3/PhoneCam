@@ -27,6 +27,7 @@
 #include "../core/web_link.h"
 #include "../core/i18n.h"
 #include "../core/overlay.h"
+#include "../core/motion.h"
 
 using namespace phonecam;
 
@@ -35,12 +36,13 @@ namespace {
 enum : int {
     IDC_WIFI = 100, IDC_USB, IDC_IP, IDC_FIND, IDC_CAMERA, IDC_RES, IDC_FPS, IDC_QUALITY,
     IDC_MIRROR, IDC_ROT, IDC_TORCH, IDC_ZOOM, IDC_CONNECT, IDC_VCAM, IDC_INSTALL, IDC_UNINSTALL,
-    IDC_STATUS, IDC_VCAMSTATE, IDC_AF, IDC_HS, IDC_THEME, IDC_WARN, IDC_ORIENT, IDC_GEAR, IDC_WARN2, IDC_VCAMHINT, IDC_TG,
+    IDC_STATUS, IDC_VCAMSTATE, IDC_AF, IDC_HS, IDC_THEME, IDC_WARN, IDC_ORIENT, IDC_GEAR, IDC_WARN2, IDC_VCAMHINT, IDC_TG, IDC_STAB, IDC_INTERP,
     // settings window
     IDS_EV = 130, IDS_EV_VAL, IDS_WB, IDS_EDGE, IDS_NR, IDS_AELOCK, IDS_AWBLOCK,
     IDS_BRI, IDS_BRI_VAL, IDS_CON, IDS_CON_VAL, IDS_SAT, IDS_SAT_VAL, IDS_GAM, IDS_GAM_VAL, IDS_SHP, IDS_SHP_VAL,
     IDS_RESET, IDS_DONE, IDS_TMP, IDS_TMP_VAL, IDS_AUTOBRI, IDS_VCAM_STATE, IDS_VCAM_BTN, IDS_VCAM_PROG, IDS_LANG,
 };
+constexpr int kGenFps = 60;  // output rate with frame generation on
 constexpr UINT WM_APP_FRAME = WM_APP + 1;
 constexpr UINT WM_APP_STATUS = WM_APP + 2;
 constexpr UINT WM_APP_FOUND = WM_APP + 3;
@@ -91,6 +93,8 @@ struct App {
     bool ae_lock = false, awb_lock = false;
     ImageAdjust adj;
     bool auto_bri = false;
+    std::atomic<bool> stab{false};     // stabilisation (PC side)
+    std::atomic<bool> interp{false};   // frame generation up to 60 FPS (PC side)
     std::string wanted_side = "back";
     bool phone_found = false;   // the phone app answered a capability query
     // Telegram / browser mode
@@ -144,7 +148,7 @@ struct App {
     scIsConnected_t scIsConn{};
     std::mutex vmu;
     void* vcam = nullptr;
-    int vw = 0, vh = 0;
+    int vw = 0, vh = 0, vfps = 0;
     std::atomic<bool> vcam_enabled{true};
     std::vector<uint8_t> vbuf;
 
@@ -214,6 +218,8 @@ void LoadImageSettings() {
     g.adj.sharpness = IniInt(L"shp", 0);
     g.adj.temperature = IniInt(L"tmp", 0);
     g.auto_bri = IniInt(L"autobri", 0) != 0;
+    g.stab = IniInt(L"stab", 0) != 0;
+    g.interp = IniInt(L"interp", 0) != 0;
 }
 
 void SaveImageSettings() {
@@ -230,6 +236,8 @@ void SaveImageSettings() {
     IniSet(L"shp", std::to_wstring(g.adj.sharpness));
     IniSet(L"tmp", std::to_wstring(g.adj.temperature));
     IniSet(L"autobri", g.auto_bri ? L"1" : L"0");
+    IniSet(L"stab", g.stab ? L"1" : L"0");
+    IniSet(L"interp", g.interp ? L"1" : L"0");
 }
 
 // Camera control lines for the phone (sent on connect and whenever something changes).
@@ -249,6 +257,8 @@ std::vector<std::string> CameraCommands() {
 void LoadSettings() {
     LoadImageSettings();
     SetCheck(IDS_AUTOBRI, g.auto_bri);
+    SetCheck(IDC_STAB, g.stab);
+    SetCheck(IDC_INTERP, g.interp);
     wchar_t ip[64];
     GetPrivateProfileStringW(L"phonecam", L"ip", L"", ip, 64, g.ini.c_str());
     SetWindowTextW(g.h[IDC_IP - 100], ip);
@@ -337,12 +347,13 @@ bool LoadVcamDll() {
 
 void VcamOpen(int w, int h, int fps) {
     std::lock_guard<std::mutex> lk(g.vmu);
-    if (g.vcam && g.vw == w && g.vh == h) return;
+    if (g.vcam && g.vw == w && g.vh == h && g.vfps == fps) return;
     if (g.vcam) { g.scDelete(g.vcam); g.vcam = nullptr; }
     if (!LoadVcamDll()) return;
     g.vcam = g.scCreate(w, h, (float)fps);
     g.vw = w;
     g.vh = h;
+    g.vfps = fps;
     g.vbuf.assign((size_t)w * h * 3, 0);
 }
 
@@ -418,15 +429,27 @@ void OnVcamDone(bool install, int result) {
 // ---------- streaming ----------
 // Conversion (vcam + preview) runs on its own thread so the network/decoder thread never waits for it.
 // Only the newest frame matters: if conversion falls behind, older frames are simply skipped.
+struct SrcFrame {
+    std::vector<uint8_t> nv12;
+    int w = 0, h = 0;
+    double t = 0;       // capture time on the phone (s), or arrival time when unknown
+    double arrive = 0;  // arrival time on this PC (s)
+};
 struct FrameSlot {
     std::mutex mu;
     std::condition_variable cv;
-    std::vector<uint8_t> nv12;
-    int w = 0, h = 0;
-    bool fresh = false;
+    std::vector<SrcFrame> q;     // waiting frames, oldest first
+    std::vector<SrcFrame> spare; // recycled buffers
     bool quit = false;
     std::thread worker;
 } g_slot;
+
+double NowSec() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER v; QueryPerformanceFrequency(&v); return v; }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
 
 void ConvertFrame(const Frame& f) {
     // Vertical video: the virtual camera switches to the rotated size, so nothing is stretched or padded.
@@ -437,7 +460,8 @@ void ConvertFrame(const Frame& f) {
     }
     if (g.vcam_enabled && g.connected) {
         int want_w = portrait ? g.base_h : g.base_w, want_h = portrait ? g.base_w : g.base_h;
-        if (g.vw != want_w || g.vh != want_h) VcamOpen(want_w, want_h, g.base_fps);
+        int want_fps = g.interp ? kGenFps : g.base_fps;
+        if (g.vw != want_w || g.vh != want_h || g.vfps != want_fps) VcamOpen(want_w, want_h, want_fps);
         std::lock_guard<std::mutex> lk(g.vmu);
         if (g.vcam) {
             // uniform scale; if the aspect ratio differs (e.g. 4:3 camera) the edges are cropped, never stretched
@@ -469,43 +493,150 @@ void ConvertFrame(const Frame& f) {
     PostMessageW(g.wnd, WM_APP_FRAME, 0, 0);
 }
 
+// Draws the overlays and hands the picture to the virtual camera and the preview.
+void Output(std::vector<uint8_t>& buf, int w, int h) {
+    if (g_ovl.AnyVisible())
+        g_ovl.Compose(buf.data(), w, buf.data() + (size_t)w * h, w, w, h, (int64_t)GetTickCount64());
+    Frame f;
+    f.width = w;
+    f.height = h;
+    f.y = buf.data();
+    f.uv = buf.data() + (size_t)w * h;
+    f.y_stride = w;
+    f.uv_stride = w;
+    ConvertFrame(f);
+}
+
+void Recycle(SrcFrame&& f) {
+    std::lock_guard<std::mutex> lk(g_slot.mu);
+    g_slot.spare.push_back(std::move(f));
+}
+
 void ConvertLoop() {
-    std::vector<uint8_t> local;
+    Stabilizer stab;
+    FrameInterpolator gen;
+    bool stab_on = false, gen_on = false;
+    double last_t = -1;
+    std::vector<uint8_t> out;
+    // Frame generation: the picture for clock time T shows the source time T - delay. delay follows how late frames
+    // arrive (network jitter) plus one frame interval, so the frame after that moment is always already here.
+    // Frames wait in `pending` until the picture time reaches them.
+    std::vector<SrcFrame> pending;
+    double lag_max = 0, delay = 0, interval = 1.0 / 30, next_tick = 0;
+    bool timing_ok = false;
     for (;;) {
-        int w, h;
+        SrcFrame src;
+        bool have = false;
         {
             std::unique_lock<std::mutex> lk(g_slot.mu);
-            g_slot.cv.wait(lk, [] { return g_slot.fresh || g_slot.quit; });
+            if (gen_on && (gen.HasFrame() || !pending.empty())) {
+                double wait = next_tick - NowSec();
+                if (wait > 0 && g_slot.q.empty() && !g_slot.quit)
+                    g_slot.cv.wait_for(lk, std::chrono::microseconds((int64_t)(wait * 1e6) + 1));
+            } else {
+                g_slot.cv.wait(lk, [] { return !g_slot.q.empty() || g_slot.quit; });
+            }
             if (g_slot.quit) return;
-            local.swap(g_slot.nv12);
-            w = g_slot.w;
-            h = g_slot.h;
-            g_slot.fresh = false;
+            if (!g_slot.q.empty()) {
+                if (!g.interp) {  // without frame generation only the newest frame matters
+                    while (g_slot.q.size() > 1) {
+                        g_slot.spare.push_back(std::move(g_slot.q.front()));
+                        g_slot.q.erase(g_slot.q.begin());
+                    }
+                }
+                src = std::move(g_slot.q.front());
+                g_slot.q.erase(g_slot.q.begin());
+                have = true;
+            }
         }
-        if (g_ovl.AnyVisible())
-            g_ovl.Compose(local.data(), w, local.data() + (size_t)w * h, w, w, h, (int64_t)GetTickCount64());
-        Frame f;
-        f.width = w;
-        f.height = h;
-        f.y = local.data();
-        f.uv = local.data() + (size_t)w * h;
-        f.y_stride = w;
-        f.uv_stride = w;
-        ConvertFrame(f);
+        // settings switched on the fly
+        if (g.stab != stab_on) { stab_on = g.stab; stab.Reset(); }
+        if (g.interp != gen_on) {
+            gen_on = g.interp;
+            gen.Reset();
+            for (auto& p : pending) Recycle(std::move(p));
+            pending.clear();
+            timing_ok = false;
+        }
+
+        if (have) {
+            const int w = src.w, h = src.h;
+            double dt = last_t >= 0 ? src.t - last_t : 0;
+            bool jump = dt <= 0 || dt > 1;  // new stream, reconnect, clock jump
+            last_t = src.t;
+            if (stab_on) stab.Process(src.nv12.data(), w, h, jump ? 1.0 / 30 : dt);
+            if (!gen_on) {
+                Output(src.nv12, w, h);
+                Recycle(std::move(src));
+            } else {
+                if (jump || (gen.HasFrame() && (w != gen.Width() || h != gen.Height()))) {
+                    gen.Reset();
+                    for (auto& p : pending) Recycle(std::move(p));
+                    pending.clear();
+                    timing_ok = false;
+                }
+                if (!jump) interval += (std::min(dt, 0.2) - interval) * 0.1;
+                double lag = src.arrive - src.t;  // includes the clock difference, only its changes matter
+                if (!timing_ok) {
+                    lag_max = lag;
+                    delay = lag + interval + 0.004;
+                    next_tick = NowSec();
+                    timing_ok = true;
+                } else {
+                    lag_max = std::max(lag, lag_max - 0.0002);  // slowly forgets a late frame
+                    double want = lag_max + interval + 0.004;
+                    if (want > delay + 0.15 || want < delay - 0.3) delay = want;  // something changed a lot
+                    else if (want > delay) delay += (want - delay) * 0.25;         // late: catch up quickly
+                    else delay += (want - delay) * 0.02;                           // early: shrink gently
+                }
+                pending.push_back(std::move(src));
+                while (pending.size() > 6) { Recycle(std::move(pending.front())); pending.erase(pending.begin()); }
+            }
+        }
+        // frame generation: one picture per tick of the 60 FPS clock
+        if (gen_on && (gen.HasFrame() || !pending.empty())) {
+            double now = NowSec();
+            if (now + 0.0005 >= next_tick) {
+                if (now - next_tick > 0.05) next_tick = now;  // fell behind (slow PC / pause): don't try to catch up
+                next_tick += 1.0 / kGenFps;
+                const double t = now - delay;
+                // move on to the next pair of frames once the picture time has passed the newer one
+                while (!pending.empty() && (!gen.HasFrame() || t >= gen.T1())) {
+                    SrcFrame& f = pending.front();
+                    gen.Push(f.nv12.data(), f.w, f.h, f.t);
+                    Recycle(std::move(f));
+                    pending.erase(pending.begin());
+                }
+                out.resize((size_t)gen.Width() * gen.Height() * 3 / 2);
+                gen.Render(t, out.data());
+                Output(out, gen.Width(), gen.Height());
+            }
+        }
     }
 }
 
 void OnFrame(const Frame& f) {
+    const double arrive = NowSec();
     std::lock_guard<std::mutex> lk(g_slot.mu);
+    SrcFrame s;
+    if (!g_slot.spare.empty()) { s = std::move(g_slot.spare.back()); g_slot.spare.pop_back(); }
     size_t ysz = (size_t)f.width * f.height;
-    g_slot.nv12.resize(ysz * 3 / 2);
-    uint8_t* d = g_slot.nv12.data();
+    s.nv12.resize(ysz * 3 / 2);
+    uint8_t* d = s.nv12.data();
     for (int y = 0; y < f.height; y++) memcpy(d + (size_t)y * f.width, f.y + (size_t)y * f.y_stride, f.width);
     uint8_t* duv = d + ysz;
     for (int y = 0; y < f.height / 2; y++) memcpy(duv + (size_t)y * f.width, f.uv + (size_t)y * f.uv_stride, f.width);
-    g_slot.w = f.width;
-    g_slot.h = f.height;
-    g_slot.fresh = true;
+    s.w = f.width;
+    s.h = f.height;
+    s.arrive = arrive;
+    s.t = f.pts_us ? f.pts_us / 1e6 : arrive;
+    // the converter is far behind (slow PC): drop the oldest
+    while (g_slot.q.size() >= 4) {
+        g_slot.spare.push_back(std::move(g_slot.q.front()));
+        g_slot.q.erase(g_slot.q.begin());
+    }
+    g_slot.q.push_back(std::move(s));
+    while (g_slot.spare.size() > 4) g_slot.spare.pop_back();
     if (!g_slot.worker.joinable()) g_slot.worker = std::thread(ConvertLoop);
     g_slot.cv.notify_one();
 }
@@ -742,7 +873,7 @@ void Connect() {
     g.client.SetAdjust(g.adj);
     g.client.SetExposureEv(g.ev10 / 10.0f);
     g.client.SetAutoBrightness(g.auto_bri);
-    if (g.vcam_enabled) VcamOpen(r.w, r.h, c.fps);
+    if (g.vcam_enabled) VcamOpen(r.w, r.h, g.interp ? kGenFps : c.fps);
     g.client.SetControlCallback([](const std::string& name, float v) {
         WPARAM k = name == "torch" ? 1 : name == "zoom" ? 2 : name == "battery" ? 3 : name == "charging" ? 4 : 0;
         if (k) PostMessageW(g.wnd, WM_APP_CTRL, k, (LPARAM)(int)lround(v * 10));
@@ -877,6 +1008,33 @@ int TextWidth(HFONT f, const wchar_t* t) {
     return sz.cx;
 }
 
+const wchar_t* StabTip() { return TRW(L"Стабилизация\n\n"
+    L"Убирает дрожание рук: программа следит, как сдвигается картинка от кадра к кадру, и сдвигает её обратно. "
+    L"Плавные повороты камеры остаются.\n\n"
+    L"Картинка немного приближается (на 10%), чтобы по краям не было пустых полос."); }
+const wchar_t* InterpTip() { return TRW(L"Генерация кадров\n\n"
+    L"Достраивает промежуточные кадры между настоящими, следя за движением каждой части картинки. "
+    L"Вебка выдаёт 60 к/с, движение плавнее, даже если телефон шлёт 30 к/с или кадры приходят неровно.\n\n"
+    L"Добавляет задержку примерно на один кадр и нагружает процессор. "
+    L"При очень быстром движении по краям движущихся предметов бывают искажения."); }
+
+void AddTip(HWND owner, HWND target, const wchar_t* tip) {
+    HWND tt = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                              CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, owner, nullptr, g.inst,
+                              nullptr);
+    TOOLINFOW ti{};
+    ti.cbSize = sizeof ti;
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = owner;
+    ti.uId = (UINT_PTR)target;
+    ti.lpszText = (LPWSTR)tip;
+    SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    SendMessageW(tt, TTM_SETMAXTIPWIDTH, 0, S(360));
+    SendMessageW(tt, TTM_SETDELAYTIME, TTDT_AUTOPOP, 60000);
+    SendMessageW(tt, TTM_SETDELAYTIME, TTDT_INITIAL, 500);
+    SendMessageW(tt, WM_SETFONT, (WPARAM)g.font, TRUE);
+}
+
 void AddSmartBrightnessTip(HWND owner, HWND target) {
     HWND tt = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                               CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, owner, nullptr, g.inst,
@@ -942,6 +1100,11 @@ void BuildUi() {
 
     CheckBox(IDC_MIRROR, TRW(L"Отразить зеркально"), L, y, 150);
     CheckBox(IDC_ROT, TRW(L"Повернуть 180°"), L + 150, y, 130);
+    y += 28;
+    CheckBox(IDC_STAB, TRW(L"Стабилизация"), L, y, 150);
+    CheckBox(IDC_INTERP, TRW(L"Генерация кадров"), L + 150, y, 130);
+    AddTip(g.wnd, g.h[IDC_STAB - 100], StabTip());
+    AddTip(g.wnd, g.h[IDC_INTERP - 100], InterpTip());
     y += 28;
     const wchar_t* sb = TRW(L"Умная яркость PhoneCam");
     int sbw = (int)(TextWidth(g.font, sb) / g.dpi) + 28;
@@ -2960,7 +3123,7 @@ LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_GETMINMAXINFO: {
         auto* mm = (MINMAXINFO*)lp;
-        mm->ptMinTrackSize = {S(880), S(804)};
+        mm->ptMinTrackSize = {S(880), S(832)};
         return 0;
     }
     case WM_ERASEBKGND: {
@@ -3177,6 +3340,14 @@ LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         switch (id) {
         case IDC_CONNECT: Connect(); break;
         case IDC_THEME: SetTheme(!g.dark); break;
+        case IDC_STAB:
+            g.stab = Checked(IDC_STAB);
+            SaveImageSettings();
+            break;
+        case IDC_INTERP:
+            g.interp = Checked(IDC_INTERP);
+            SaveImageSettings();
+            break;
         case IDS_AUTOBRI:
             g.auto_bri = Checked(IDS_AUTOBRI);
             g.client.SetAutoBrightness(g.auto_bri);
@@ -3387,7 +3558,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     sc.lpszClassName = L"PhoneCamSettings";
     RegisterClassExW(&sc);
 
-    RECT r{0, 0, S(1060), S(794)};
+    RECT r{0, 0, S(1060), S(822)};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     HWND w = CreateWindowExW(0, wc.lpszClassName, TRW(L"PhoneCam - телефон как вебкамера"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr,

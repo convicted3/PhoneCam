@@ -62,6 +62,14 @@ T = {
 "Отразить зеркально": ("Mirror", "Віддзеркалити"),
 "Повернуть 180°": ("Rotate 180°", "Повернути 180°"),
 "Умная яркость PhoneCam": ("PhoneCam Smart Brightness", "Розумна яскравість PhoneCam"),
+"Стабилизация": ("Stabilization", "Стабілізація"),
+"Генерация кадров": ("Frame generation", "Генерація кадрів"),
+"Стабилизация\n\nУбирает дрожание рук: программа следит, как сдвигается картинка от кадра к кадру, и сдвигает её обратно. Плавные повороты камеры остаются.\n\nКартинка немного приближается (на 10%), чтобы по краям не было пустых полос.":
+ ("Stabilization\n\nRemoves hand shake: the app tracks how the picture shifts from frame to frame and shifts it back. Smooth camera turns stay.\n\nThe picture is zoomed in a little (by 10%) so there are no empty strips at the edges.",
+  "Стабілізація\n\nПрибирає тремтіння рук: програма стежить, як зсувається картинка від кадру до кадру, і зсуває її назад. Плавні повороти камери лишаються.\n\nКартинка трохи наближується (на 10%), щоб по краях не було порожніх смуг."),
+"Генерация кадров\n\nДостраивает промежуточные кадры между настоящими, следя за движением каждой части картинки. Вебка выдаёт 60 к/с, движение плавнее, даже если телефон шлёт 30 к/с или кадры приходят неровно.\n\nДобавляет задержку примерно на один кадр и нагружает процессор. При очень быстром движении по краям движущихся предметов бывают искажения.":
+ ("Frame generation\n\nBuilds in-between frames between the real ones by following the motion of every part of the picture. The webcam outputs 60 fps and motion is smoother, even if the phone sends 30 fps or frames arrive unevenly.\n\nAdds about one frame of delay and loads the CPU. With very fast motion the edges of moving objects can get distorted.",
+  "Генерація кадрів\n\nДобудовує проміжні кадри між справжніми, стежачи за рухом кожної частини картинки. Вебка видає 60 к/с, рух плавніший, навіть якщо телефон шле 30 к/с або кадри приходять нерівно.\n\nДодає затримку приблизно на один кадр і навантажує процесор. При дуже швидкому русі по краях рухомих предметів бувають спотворення."),
 "60 FPS через скоростную съёмку": ("60 FPS via high-speed capture", "60 FPS через швидкісну зйомку"),
 "Управление": ("Controls", "Керування"),
 "Горизонтально": ("Landscape", "Горизонтально"),
