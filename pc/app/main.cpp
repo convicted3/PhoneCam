@@ -467,19 +467,15 @@ std::wstring GenStatus() {
         swprintf(b, 200, TRW(L"\nВебка получает %.0f к/с"), outs / sec);
         s += b;
         if (g.interp) {
-            swprintf(b, 200, TRW(L" (из них сгенерировано %.0f)"), gens / sec);
+            std::wstring info;
+            { std::lock_guard<std::mutex> lk(g.gen_mu); info = g.gen_info; }
+            swprintf(b, 200, TRW(L", из них сгенерировано %.0f (x%d, %ls)"), gens / sec, g.gen_mult.load(), info.c_str());
             s += b;
         }
     }
     if (g.stab) {
         swprintf(b, 200, TRW(L"\nСтабилизация: точек %d, поправка %.0f пикс."), g.stab_points.load(), g.stab_shift.load());
         s += b;
-    }
-    if (g.interp) {
-        std::wstring info;
-        { std::lock_guard<std::mutex> lk(g.gen_mu); info = g.gen_info; }
-        s += std::wstring(L"\n") + TRW(L"Генерация кадров x") + std::to_wstring(g.gen_mult.load());
-        if (!info.empty()) s += L": " + info;
     }
     int want = g.interp ? std::min(240, g.base_fps * g.gen_mult) : g.base_fps;
     if (g.vcam && want != g.vcam_fps)
@@ -3370,7 +3366,11 @@ LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             bool changed = g.state != p->first;
             g.state = p->first;
             g.status = p->second;
-            if (p->first == State::Streaming) g.status += GenStatus();
+            if (p->first == State::Streaming) {
+                // what the webcam really gets goes first: the status box shows only the first lines
+                std::wstring gs = GenStatus();
+                if (!gs.empty()) g.status = gs.substr(1) + L"\n" + g.status;
+            }
             if (changed && p->first != State::Streaming) SetBattery(-1, false);
             if (changed) TrayUpdate(false);
             SetWindowTextW(g.h[IDC_STATUS - 100], g.status.c_str());

@@ -14,7 +14,7 @@ inline int Clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 inline float Clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 inline double Clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-int PyramidFactor(int w) { return std::max(1, (int)std::lround(w / 480.0)); }
+int PyramidFactor(int w) { return std::max(1, (w + 479) / 480); }
 
 // bilinear sample of an 8-bit plane with given pixel step (1 = luma, 2 = one channel of interleaved chroma)
 inline float Sample8(const uint8_t* p, int stride, int step, int w, int h, float x, float y) {

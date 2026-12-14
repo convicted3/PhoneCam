@@ -480,7 +480,7 @@ bool Client::Session(std::string& err) {
         if (now - stat_t0 < 1000) return;
         double sec = (now - stat_t0) / 1000.0;
         char sb[400];
-        snprintf(sb, sizeof sb, TR("%dx%d@%d%s • приём %.0f к/с (%.1f Мбит/с) • вывод %.0f к/с%s%s%s"),
+        snprintf(sb, sizeof sb, TR("%dx%d@%d%s • приём %.0f к/с (%.1f Мбит/с) • декодировано %.0f к/с%s%s%s"),
                  w, h, real_fps, cfg_.usb ? " USB" : "", pk_in / sec, bytes * 8 / sec / 1e6, decoded / sec,
                  errors ? TR(" • ошибок декодера ") : "", errors ? std::to_string(errors).c_str() : "",
                  skipped ? (TR(" • пропущено ") + std::to_string(skipped)).c_str() : "");
@@ -745,7 +745,7 @@ bool Client::SessionWeb(std::string& err) {
         std::string msg;
         if (video) {
             char b[300];
-            snprintf(b, sizeof b, TR("%dx%d • приём %.0f к/с (%.1f Мбит/с) • вывод %.0f к/с • через Телеграм/браузер"),
+            snprintf(b, sizeof b, TR("%dx%d • приём %.0f к/с (%.1f Мбит/с) • декодировано %.0f к/с • через Телеграм/браузер"),
                      w, h, st.frames / sec, bytes * 8 / sec / 1e6, decoded / sec);
             msg = b;
             if (st.lost || st.nacks) {
